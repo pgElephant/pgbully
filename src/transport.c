@@ -81,7 +81,7 @@ static PGconn *
 get_conn(const PgbPeer *peer)
 {
     PgbConn    *slot = cache_slot(peer->node_id);
-    StringInfoData conninfo;
+    char        secs[16];
     int         connect_secs;
 
     if (slot == NULL)
@@ -107,17 +107,27 @@ get_conn(const PgbPeer *peer)
     connect_secs = pgbully_connect_timeout_ms / 1000;
     if (connect_secs < 1)
         connect_secs = 1;
+    snprintf(secs, sizeof(secs), "%d", connect_secs);
 
-    initStringInfo(&conninfo);
-    appendStringInfoString(&conninfo, peer->conninfo);
-    appendStringInfo(&conninfo,
-                     " connect_timeout=%d keepalives=1 keepalives_idle=2"
-                     " keepalives_interval=2 keepalives_count=2"
-                     " application_name=pgbully",
-                     connect_secs);
+    /*
+     * Hand the peer's conninfo to libpq as an expandable dbname rather than
+     * appending our settings to it as text.  Appending works for the
+     * "key=value" form but corrupts a postgresql:// URI, which libpq then
+     * refuses -- leaving the peer silently unreachable.  The settings after
+     * dbname override anything the conninfo says about the same keywords.
+     */
+    {
+        const char *keywords[] = {
+            "dbname", "connect_timeout", "keepalives", "keepalives_idle",
+            "keepalives_interval", "keepalives_count", "application_name",
+            NULL
+        };
+        const char *values[] = {
+            peer->conninfo, secs, "1", "2", "2", "2", "pgbully", NULL
+        };
 
-    slot->conn = PQconnectdb(conninfo.data);
-    pfree(conninfo.data);
+        slot->conn = PQconnectdbParams(keywords, values, 1);
+    }
 
     if (PQstatus(slot->conn) != CONNECTION_OK)
     {

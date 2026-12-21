@@ -56,9 +56,12 @@ for my $i (0 .. 1)
     push @ports, $node->port;
 }
 
-my $membership = join(', ',
-    map { ($_ + 1) . ": host=127.0.0.1 port=$ports[$_] dbname=postgres user=$ENV{USER}" }
-      (0 .. 1));
+# Node 2 is described by a postgresql:// URI and node 1 by key=value pairs,
+# so both conninfo forms are exercised: libpq refuses a URI that has extra
+# settings appended to it as text, which would split the cluster.
+my $membership =
+    "1: host=127.0.0.1 port=$ports[0] dbname=postgres user=$ENV{USER}, "
+  . "2: postgresql://$ENV{USER}\@127.0.0.1:$ports[1]/postgres";
 
 for my $i (0 .. 1)
 {
