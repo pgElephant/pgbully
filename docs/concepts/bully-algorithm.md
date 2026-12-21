@@ -3,7 +3,7 @@
 pgBully implements the leader-election algorithm introduced by Hector
 Garcia-Molina in *"Elections in a Distributed Computing System"* (IEEE
 Transactions on Computers, 1982), with a small, practical extension: a
-monotonic **term** that hardens it against stale messages and clock effects.
+monotonic **term** that protects it against messages from stale leaders.
 
 ## The textbook algorithm
 
@@ -34,7 +34,7 @@ live id, which wins. A recovering high-id process re-runs the election and
 |---|---|
 | Process id | `pgbully.node_id` |
 | ELECTION message | `pgbully.rpc_election(from)` over libpq |
-| OK / ANSWER | the libpq call simply *succeeding* (the peer is reachable) |
+| OK / ANSWER | `rpc_election()` returning the peer's id; a peer that is not taking part (disabled, or still joining) returns `NULL` and is not waited for |
 | COORDINATOR message | `pgbully.rpc_coordinator(id, term)` |
 | "leader is gone" detection | `election_timeout` elapses with no `HEARTBEAT` |
 | recovering process re-elects | worker raises `election_requested` on startup |
@@ -45,19 +45,16 @@ node is noticed quickly.
 
 ### Worker states
 
-```
-        ┌─────────────────────────────────────────────────────────┐
-        │                                                         (heard higher term)
-        ▼                                                             │
-   ┌──────────┐  timeout / asked   ┌───────────┐  no higher answers  ┌────────┐
-   │ FOLLOWER │ ─────────────────▶ │ CANDIDATE │ ──────────────────▶ │ LEADER │
-   └──────────┘                    └─────┬─────┘                     └────────┘
-        ▲                                │ a higher node answers          │
-        │ COORDINATOR/HEARTBEAT          ▼                                │
-        │                          ┌───────────┐                         │
-        └───────────────────────── │  WAITING  │ ◀───────────────────────┘
-                  (winner found)   └───────────┘   (timeout → re-elect)
-```
+| From | Event | To |
+|---|---|---|
+| FOLLOWER | `election_timeout` passes without a heartbeat, or the worker starts | CANDIDATE |
+| CANDIDATE | no higher id answers | LEADER |
+| CANDIDATE | a higher id answers | WAITING |
+| WAITING | a coordinator message or heartbeat arrives from the winner | FOLLOWER |
+| WAITING | no winner announces itself within `election_timeout` | CANDIDATE |
+| LEADER | a heartbeat reply carries a higher term | FOLLOWER |
+| any | a coordinator message or heartbeat with a newer term | FOLLOWER |
+| any but CANDIDATE | a lower id starts an election, or leads | CANDIDATE |
 
 - **FOLLOWER** — following a known leader, or waiting for one to appear.
 - **CANDIDATE** — actively probing higher-id peers right now.
@@ -74,7 +71,9 @@ or two partitions can briefly each elect a leader. pgBully attaches a
 monotonically increasing **term** to leadership:
 
 - A node becoming leader **increments** the term and stamps its COORDINATOR and
-  HEARTBEAT messages with it.
+  HEARTBEAT messages with it. Every node writes the highest term it has seen
+  to `pgbully.term` in its data directory (or `pgbully.data_dir`) each time
+  it changes, so a restarted node never goes back to an older term.
 - A COORDINATOR/HEARTBEAT is **accepted only if its term ≥ the receiver's
   term**; older announcements are ignored.
 - Every HEARTBEAT reply carries the receiver's current term. If a leader sees a
@@ -82,7 +81,13 @@ monotonically increasing **term** to leadership:
 
 This means a stale leader emerging from a partition is harmless: its term is
 behind, its messages are rejected, and its own heartbeat replies tell it to
-resign.
+resign. [Split brain](split-brain.md) walks through a partition and its
+healing step by step.
+
+pgBully also ignores leadership claims from nodes outside the membership: a
+COORDINATOR from a non-member is dropped, and so is a HEARTBEAT unless it
+carries a newer membership list than the receiver's. A node removed while it
+was down therefore cannot take the cluster over when it returns.
 
 ## The bully reasserts itself
 
@@ -99,28 +104,26 @@ about one election cycle, exactly as Garcia-Molina described.
 
 ## Guarantees and limits
 
-**What it guarantees** (under a correct, fully-connected configuration):
+Under a correct configuration on a fully connected network:
 
-- The highest reachable id converges to leadership.
+- The highest reachable id becomes leader.
 - After the leader fails, the next-highest reachable id takes over within
-  roughly `election_timeout`.
-- The term is monotonic, so stale leaders are fenced out by message rejection.
+  about `election_timeout` plus the time to contact the higher ids.
+- The term only grows, so stale leaders are fenced out by message rejection.
 
-**What it does not guarantee:**
+What it does not guarantee:
 
-- It is **not** a quorum/consensus protocol like Raft or Paxos. It does not use
-  majority voting and does not by itself prevent two nodes in *different*
-  network partitions from each believing they lead their side. The term
-  mechanism resolves this the moment the partition heals (the lower-term leader
-  steps down), but during a partition each side may act as leader.
-- It does **not** fence I/O or move data. If you need write fencing or
-  split-brain protection for application correctness, combine
-  `pgbully.is_leader()` with an external fencing mechanism. See
-  [operations.md](operations.md#consistency-caveats).
+- **A single leader during a partition.** It is not a quorum protocol like
+  Raft or Paxos and does not use majority voting, so each side of a network
+  partition can elect a leader. The term resolves this when the partition
+  heals; see [split brain](split-brain.md).
+- **I/O fencing.** pgBully reports the election result; it does not block
+  writes on a node that is not the leader or move data. See
+  [limits](../operations/limits.md).
 
-For most "one active node at a time" coordination tasks on a reliable network
-— scheduled jobs, a singleton writer, choosing a replication source — the
-Bully algorithm is simple, fast, and dependency-free.
+For one-active-node coordination on a reliable network (scheduled jobs, a
+singleton writer, choosing a replication source) the Bully algorithm is
+simple, fast and needs nothing beyond PostgreSQL.
 
 ## Complexity
 

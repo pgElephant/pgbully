@@ -6,13 +6,14 @@ Most questions are answered in the docs:
 
 | Question | Document |
 |---|---|
-| How do I build and install it? | [docs/installation.md](docs/installation.md) |
-| What does each setting do? | [docs/configuration.md](docs/configuration.md) |
-| What SQL can I call? | [docs/api.md](docs/api.md) |
-| How do I drive it from a cluster manager? | [docs/cluster-api.md](docs/cluster-api.md) |
-| How does the algorithm behave? | [docs/algorithm.md](docs/algorithm.md) |
-| It is not electing a leader | [docs/operations.md](docs/operations.md#troubleshooting) |
-| Something more general | [docs/faq.md](docs/faq.md) |
+| How do I build and install it? | [docs/getting-started/installation.md](docs/getting-started/installation.md) |
+| How do I get a cluster running? | [docs/getting-started/quick-start.md](docs/getting-started/quick-start.md) |
+| What does each setting do? | [docs/user-guide/configuration.md](docs/user-guide/configuration.md) |
+| What SQL can I call? | [docs/user-guide/sql-functions.md](docs/user-guide/sql-functions.md) |
+| How do I drive it from a cluster manager? | [docs/user-guide/cluster-api.md](docs/user-guide/cluster-api.md) |
+| How does the algorithm behave? | [docs/concepts/bully-algorithm.md](docs/concepts/bully-algorithm.md) |
+| It is not electing a leader | [docs/operations/troubleshooting.md](docs/operations/troubleshooting.md) |
+| Something more general | [docs/operations/faq.md](docs/operations/faq.md) |
 
 ## Asking a question
 

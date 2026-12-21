@@ -44,4 +44,4 @@ anonymous.
   connect as.
 - pgBully elects a leader but does not fence writes. Do not rely on it alone
   for split-brain protection in correctness-critical workloads; see
-  [docs/operations.md](docs/operations.md#consistency-caveats).
+  [docs/concepts/split-brain.md](docs/concepts/split-brain.md).

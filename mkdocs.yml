@@ -12,6 +12,7 @@ theme:
   name: material
   features:
     - navigation.sections
+    - navigation.indexes
     - navigation.top
     - content.code.copy
     - search.highlight
@@ -31,14 +32,35 @@ theme:
 
 nav:
   - Home: index.md
-  - Installation: installation.md
-  - Configuration: configuration.md
-  - Architecture: architecture.md
-  - Algorithm: algorithm.md
-  - SQL API: api.md
-  - Cluster-manager API: cluster-api.md
-  - Operations: operations.md
-  - FAQ: faq.md
+  - Getting started:
+      - getting-started/index.md
+      - Installation: getting-started/installation.md
+      - Quick start: getting-started/quick-start.md
+  - User guide:
+      - user-guide/index.md
+      - Configuration: user-guide/configuration.md
+      - Tutorial: user-guide/tutorial.md
+      - Cluster operations: user-guide/cluster-operations.md
+      - SQL functions: user-guide/sql-functions.md
+      - Cluster-manager API: user-guide/cluster-api.md
+  - Concepts:
+      - concepts/index.md
+      - The Bully algorithm: concepts/bully-algorithm.md
+      - Architecture: concepts/architecture.md
+      - Replication: concepts/replication.md
+      - Split brain: concepts/split-brain.md
+  - Operations:
+      - operations/index.md
+      - Monitoring: operations/monitoring.md
+      - Best practices: operations/best-practices.md
+      - Limits: operations/limits.md
+      - Troubleshooting: operations/troubleshooting.md
+      - FAQ: operations/faq.md
+  - Development:
+      - development/index.md
+      - Building and packaging: development/building.md
+      - Testing: development/testing.md
+      - Contributing: development/contributing.md
 
 markdown_extensions:
   - admonition
@@ -48,8 +70,9 @@ markdown_extensions:
   - pymdownx.highlight
   - pymdownx.superfences
 
-# Fail the build on a link that points at a page that does not exist.
+# Fail the build on a link to a page, or a heading, that does not exist.
 validation:
   links:
     absolute_links: ignore
     unrecognized_links: warn
+    anchors: warn

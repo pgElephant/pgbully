@@ -181,12 +181,9 @@ CREATE VIEW pgbully.cluster AS
 --      pgbully.member_list            etcd-style member listing
 --      pgbully.cluster_state          shared-memory state as a view
 --
--- The interface also covers log replication and a key/value store.  pgBully
--- elects a leader and nothing else, so it does not carry those: there is no
--- pgbully.kv_put(), no pgbully.log_append(), and no tables behind them.  A
--- caller that needs replicated state wants a different backend, and finding
--- out at CREATE EXTENSION time beats finding out from a function that exists
--- only to refuse.
+-- The interface also covers a key/value store and log replication; both are
+-- defined further down, with weaker guarantees than a consensus backend's
+-- (see docs/concepts/replication.md).
 -- ===========================================================================
 
 -- ===========================================================================
@@ -699,8 +696,8 @@ SELECT
 WHERE false;
 
 -- ---------------------------------------------------------------------------
--- Replicated log.  Leader-owned and ordered; see docs/cluster-api.md for what
--- a committed entry does and does not promise.
+-- Replicated log.  Leader-owned and ordered; see docs/concepts/replication.md
+-- for what a committed entry does and does not promise.
 -- ---------------------------------------------------------------------------
 CREATE TABLE pgbully.log (
     log_index   bigint      PRIMARY KEY CHECK (log_index > 0),

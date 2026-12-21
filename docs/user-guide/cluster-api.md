@@ -1,21 +1,19 @@
 # Cluster-manager API
 
-pgBully's native functions live in the `pgbully` schema and are shaped around
-the Bully algorithm — see [api.md](api.md). Alongside them, pgBully implements
-the vendor-neutral interface that cluster managers and control planes expect
-from any PostgreSQL consensus backend, so an application that only needs to
-know who leads runs on pgBully without changes.
+Alongside its [native functions](sql-functions.md), pgBully implements the
+vendor-neutral interface that cluster managers and control planes expect from
+a PostgreSQL consensus backend, so an application written against that
+interface runs on pgBully unchanged. The interface covers membership,
+introspection, a replicated key/value store, a replicated log, and a set of
+etcd-style views. This page is the reference for all of it.
 
-That interface also covers a replicated key/value store, and pgBully provides
-one — with weaker guarantees than a quorum system can offer, spelled out in
-[the key/value store](#the-keyvalue-store) below. It does not provide the
-log-replication functions: without a quorum there is nothing meaningful to put
-behind them.
-
-Everything lives in the `pgbully` schema — functions, views and tables alike.
-The schema *is* the namespace, so nothing carries a redundant `pgbully_`
+Everything lives in the `pgbully` schema, functions, views and tables alike.
+The schema is the namespace, so nothing carries a redundant `pgbully_`
 prefix: it is `pgbully.get_cluster_status()`, never
 `pgbully.pgbully_get_cluster_status()`.
+
+Who may call what is listed once, in
+[permissions](sql-functions.md#permissions).
 
 ---
 
@@ -25,8 +23,8 @@ prefix: it is `pgbully.get_cluster_status()`, never
 
 Loads the membership into shared memory and wakes the election worker: the
 list saved in `pgbully.members` if the membership has ever been changed at
-runtime, otherwise `pgbully.nodes`.
-Returns `false` with a warning — rather than raising — if the extension is not
+runtime, otherwise `pgbully.nodes` or `pgbully.initial_cluster`. Returns
+`false` with a warning, rather than raising, if the extension is not
 in `shared_preload_libraries` or neither `pgbully.node_id` nor `pgbully.name`
 identifies the node.
 
@@ -45,48 +43,31 @@ SELECT pgbully.add_node(4, '10.0.0.4', 5432);
 -- conninfo becomes: host='10.0.0.4' port=5432 dbname='app' user='repl'
 ```
 
-The leader numbers the new list with its term and the next membership
-version, saves it, and pushes it to every member. It returns `true` once a
-majority of the new list — the leader included — holds it. Short of a
-majority it returns `false` with a `WARNING`, and
+The leader saves the new list and pushes it to every member, and returns
+`true` once a majority of the new list, the leader included, holds it. Short
+of a majority it returns `false` with a `WARNING`, and
 `pgbully.get_command_status()` lists the change as `proposed`: it is in effect
 on the leader and on the members that received it, and the rest pick it up
-from the leader's heartbeats when they are reachable again.
+from the leader's heartbeats. If the new member outranks the leader, an
+election follows so that it can take over.
 
-If the new member outranks the leader, an election follows so it can take
-over. A new node started with `pgbully.initial_cluster_state = 'existing'`
-waits passively for exactly this call; see
-[configuration.md](configuration.md#pgbullyinitial_cluster_state).
+Calling it with the id of an existing member re-points that member. Only
+`host`, `port`, `dbname` and `user` end up in the conninfo.
 
-Membership is persistent and leader-owned:
+Raises on a non-positive id, an empty address, a port outside 1 to 65535, or
+a cluster already holding the maximum of 64 members.
 
-- **Saved.** Every node writes the list it holds to `pgbully.members` in the
-  data directory, and reads it back on startup. `pgbully.nodes` only seeds the
-  list a node starts with; once the membership has been changed at runtime,
-  editing `pgbully.nodes` and reloading no longer changes it.
-- **Caught up.** The leader advertises the term and version of its list on
-  every heartbeat. A member that was down while the list changed pulls the
-  current one when it is back; a member holding a *newer* list — because the
-  leader itself was down — hands it to the leader.
-- **Agreed.** Once caught up, `pgbully.get_nodes()` and
-  `pgbully.get_nodes_from_raft()` list the same members on every node.
-
-Raises on a non-positive id, an empty address, a port outside 1–65535, or a
-cluster already holding the maximum of 64 nodes.
+How membership is saved, caught up and agreed, and how to join a node to a
+running cluster, is in [cluster operations](cluster-operations.md#adding-and-removing-nodes).
 
 ### `pgbully.remove_node(node_id integer) → boolean`
 
 Drops a member. Leader only, propagated and confirmed like
-`pgbully.add_node()`. The node removed is sent the new list as well, so it
-learns that it is out: its worker goes idle and it stops taking part. Returns
-`false` with a warning if the node was not a member; raises if you try to
-remove the leader itself.
-
-A member ignores election messages from a node that is not in its list, so a
-node removed while it was down cannot take the cluster over when it comes
-back. It still believes in its old list, though, and may report itself as
-leader of it; set `pgbully.enabled = off` on it, or delete its
-`pgbully.members`, before bringing it back.
+`pgbully.add_node()`. The removed node is sent the new list too, so it learns
+that it is out and its worker goes idle. Returns `false` with a warning if
+the node was not a member; raises if asked to remove the leader itself. See
+[cluster operations](cluster-operations.md#adding-and-removing-nodes) for a
+node removed while it was down.
 
 ---
 
@@ -286,8 +267,8 @@ SELECT * FROM pgbully.member_list;
 | View | Reads |
 |---|---|
 | `pgbully.log_status` | this node's id plus [`pgbully.log_get_stats()`](#pgbullylog_get_stats-and-pgbullylog_get_replication_status) |
-| `pgbully.command_status` | [`pgbully.get_command_status()`](#pgbullyget_command_status--table) |
-| `pgbully.apply_queue_status` | [`pgbully.get_apply_queue_stats()`](#pgbullyget_apply_queue_stats--record) |
+| `pgbully.command_status` | [`pgbully.get_command_status()`](#pgbullyget_command_status-table) |
+| `pgbully.apply_queue_status` | [`pgbully.get_apply_queue_stats()`](#pgbullyget_apply_queue_stats-record) |
 | `pgbully.kv_store_status` | key/value store health: entry counts, operation counters, version |
 
 One name needs a word of warning: **`pgbully.nodes`** is both this view and
@@ -299,79 +280,32 @@ reads the setting — but they are not the same object.
 
 ## The key/value store
 
-A small replicated store for cluster-scoped configuration — which node is
-active, where a job should run — that any node can read locally without a
-round trip.
-
-### What it guarantees, and what it does not
-
-pgBully elects a leader. It has no quorum, so the store
-cannot offer what a Raft-backed one does. It offers this instead:
-
-| | |
-|---|---|
-| **Writes** | Accepted **only on the leader**. A write on a follower raises, naming the leader, rather than being forwarded — so you always know which node took your data. |
-| **Ordering** | Every write takes the next version from a counter the leader owns and carries the term it was written under. A peer applies a row only if the term is at least its own and the version beats what it holds, so a deposed leader's late writes are dropped on arrival. |
-| **Replication** | A write is part of the caller's transaction. Before `kv_put()`/`kv_delete()` return, the row is sent to every peer to *hold*: kept in `pgbully.kv_pending`, invisible to every read, and the call reports whether a majority holds it (see [what a write's result means](#what-a-writes-result-means)). When the transaction commits, the writing backend pushes the row to every reachable peer, before the commit returns, and that push makes it visible; when it rolls back, whole or to a savepoint, the peers are told to drop it, so a rolled-back write never becomes visible anywhere but in the leader's own transaction. An unreachable peer does not fail the write. `PREPARE TRANSACTION` is refused after a key/value write, since nothing would push it at `COMMIT PREPARED`. |
-| **Catch-up** | The leader advertises its version on every heartbeat. A follower that is behind pulls what it missed before answering a read. "Behind" is measured from the highest version below which it holds *every* row, not from the highest version it holds, so a push that was lost is pulled even after later pushes arrived; that mark is kept in `pgbully.kv_state` and survives a restart. Conversely, a follower that is *ahead* — because it led while the current leader was down — pushes what the leader is missing. A node that was down heals in both directions. |
-| **Reads** | Local, and so may be stale by up to one heartbeat. |
-
-> **This is not a quorum store.** A write is durable on the leader, and
-> `kv_put()` can tell you that a majority held it, but no election ever looks
-> at who holds what: a network partition can still strand recent writes on
-> the side that loses the election. Do not put anything in it that you cannot
-> afford to lose.
+A small replicated store for cluster-scoped configuration (which node is
+active, where a job should run) that any node can read locally. Writes are
+accepted only on the leader; reads are local on any node and may be stale by
+up to a heartbeat. How rows replicate, and what the store does and does not
+guarantee, is explained in [replication](../concepts/replication.md); read
+it before storing anything you cannot afford to lose.
 
 ### What a write's result means
 
 `pgbully.kv_put()` and `pgbully.kv_delete()` wait, up to
-`pgbully.kv_write_timeout` (default `5s`), until a majority of the configured
-nodes — the leader counts as one — holds the write, and return:
+[`pgbully.kv_write_timeout`](configuration.md#pgbullykv_write_timeout)
+(default `5s`), until a majority of the members, the leader counted as one,
+holds the write, and return:
 
 | Result | Meaning |
 |---|---|
-| `true` | A majority holds the write durably, the leader in its own transaction and each peer as a pending row. It becomes visible on all of them when your transaction commits, and nowhere if it rolls back. |
-| `NULL` | No majority confirmed within the timeout. The write is still part of your transaction: if it commits, it is applied on the leader and pushed to the peers like any other, so it may well end up everywhere. Check `pgbully.get_command_status()` to see how far it got. |
+| `true` | A majority holds the write durably, the leader in your transaction and each peer as a pending row. It becomes visible on all of them when your transaction commits, and nowhere if it rolls back. |
+| `NULL` | No majority confirmed within the timeout. The write is still part of your transaction: if it commits, it is applied on the leader and pushed to the peers like any other, so it may well end up everywhere. `pgbully.get_command_status()` shows how far it got. |
 | `false` | The write was rejected and nothing was written: a peer is at a newer term, so this node no longer leads (it learns so on the next heartbeat). `kv_delete()` also returns `false` for a key that was not there. |
 
-Majority means more than half of the members in `pgbully.nodes` (or as
-changed by `pgbully.add_node()`), whether they are up or not: two of two, two
-of three, three of four or five. A single-node cluster is its own majority, so
-there `true` costs nothing. With `kv_write_timeout = 0` the call does not wait
-for the peers at all and returns `NULL` unless the leader alone is a majority.
-
-Why the peers *hold* the row rather than apply it: the leader commits after
-the call returns, when your transaction does, and a write it rolls back must
-not appear on a follower. So a peer keeps the row in `pgbully.kv_pending`,
-where no read, catch-up or `endpoint_hashkv` sees it, until the leader's
-commit pushes it or its rollback discards it. If that message is lost — the
-leader crashed, the network dropped it — the peer settles the row the next
-time it catches up from the leader (on a read that finds it behind, or
-`pgbully.kv_sync()`): a write the leader committed, or overwrote since, is
-taken from the leader's table; one the leader does not have is dropped once it
-can no longer belong to a transaction still open there — it is older than
-`pgbully.kv_write_timeout`, or from an older term. A newer write of the same
-key, or a `kv_reset()`, also settles it.
-
-What `true` does **not** promise, under the Bully algorithm:
-
-- **That the write survives the leader.** pgBully elects the highest
-  reachable id, not the node with the most writes, and a new leader does not
-  promote the rows it holds pending: it cannot know whether the old leader
-  committed them. A write the leader committed reaches the others when the old
-  leader comes back and they catch up from it, or when it pushes its rows to a
-  new leader that is behind (see *Catch-up* above). If the old leader's data
-  is lost, so is the write.
-- **That the write is visible on a majority yet.** It is visible once your
-  transaction commits and the push reaches the peers; until then only your
-  transaction sees it. `get_command_status()` shows whether the commit's push
-  reached a majority (`applied`) or not (`proposed`).
-- **Linearizable reads.** Reads stay local and may be stale by up to a
-  heartbeat, majority or not.
-- **Protection from split brain.** In a partition each side may elect a
-  leader. The side without a majority returns `NULL` (or `false`) for every
-  write — the signal that it may be the minority — but a write that returned
-  `NULL` still commits locally if the transaction does.
+A majority is more than half of the members, whether they are up or not: two
+of two, two of three, three of four or five. A one-node cluster is its own
+majority. With `kv_write_timeout = 0` the call does not wait for the peers
+and returns `NULL` unless the leader alone is a majority. What `true` does
+not promise is listed under
+[key/value guarantees](../concepts/replication.md#what-the-keyvalue-store-guarantees).
 
 ### `pgbully.kv_put(key text, value text) → boolean`
 
@@ -386,14 +320,14 @@ SELECT pgbully.kv_put('app/mode', 'active');
 
 On a follower:
 
-```
+```text
 ERROR:  cannot store a key: this node is not the leader
-DETAIL: Node 2 currently leads the cluster.
-HINT:   Key/value writes must be issued on the leader.
+DETAIL:  Node 2 currently leads the cluster.
+HINT:  Key/value writes must be issued on the leader.
 ```
 
 A `NULL` value is stored as `NULL`, which is distinct from the key being
-absent — use `pgbully.kv_exists()` to tell them apart.
+absent; use `pgbully.kv_exists()` to tell them apart.
 
 ### `pgbully.kv_get(key text) → text`
 
@@ -405,9 +339,9 @@ and catches up from the leader first if this node has fallen behind.
 Delete a key. Leader only. Returns `false` if the key was not there, and
 otherwise answers like `kv_put()`: `true`, `NULL` or `false`.
 
-The row becomes a tombstone rather than disappearing, because a row that is
-gone cannot be replicated — a follower would otherwise never learn of the
-deletion. `pgbully.kv_compact()` clears them.
+The row becomes a tombstone (`deleted = true`) rather than disappearing,
+because a row that is gone cannot be replicated. `pgbully.kv_compact()`
+clears tombstones.
 
 ### `pgbully.kv_exists(key text) → boolean`
 
@@ -438,9 +372,9 @@ The counters live in shared memory and reset when PostgreSQL restarts;
 
 ### `pgbully.kv_compact() → boolean`
 
-Drop tombstones, which is what keeps a delete-heavy store from growing
-forever. Leader only. Only rows below the current version go, so the version
-never moves backwards.
+Delete the tombstones below the current version from this node's table, which
+keeps a delete-heavy store from growing without bound. Leader only; it does
+not reach the followers, which keep their tombstones. Returns `true`.
 
 A `NOTICE` names the version compacted to: a peer that has not caught up past
 it will never learn of those deletions. Compact when the cluster is healthy,
@@ -448,29 +382,15 @@ not while a node is down.
 
 ### `pgbully.kv_reset() → boolean`
 
-Empty the store on this node and every reachable peer. Leader only,
-superuser-only, and exactly as blunt as it sounds.
-
-A reset is the leader declaring a new baseline, so it takes precedence: every
-peer adopts the leader's version rather than keeping its own. Without that, a
-node holding a higher version would decide the leader was behind and push the
-emptied rows straight back.
-
-The reset is durable. Every node records the highest version it has issued or
-applied in the one-row table `pgbully.kv_state`, so a node restarted after a
-reset picks up its version counter where it left off instead of starting again
-from the (now empty) store.
-
-A reset is replicated like a write. It carries a version, and a peer that
-missed the push receives it when it next catches up: `rpc_kv_since()` sends
-it first, as a row with an empty key, so the peer drops its stale rows before
-taking newer ones. Every node remembers the version of the last reset it
-applied (`pgbully.kv_state.reset_version`) and refuses any row older than it,
-so a peer that has not caught up yet cannot push the dropped rows back.
+Empty the store on this node and every reachable peer, and make the empty
+store the new baseline: a peer that missed the reset applies it when it next
+catches up, and refuses any row older than it. Leader only, superuser-only
+unless granted, and exactly as blunt as it sounds. See
+[resets](../concepts/replication.md#resets).
 
 ### `pgbully.kv_put_local(key text, value text) → boolean`
 
-Change this node's copy of a key without involving the leader or any peer —
+Change this node's copy of a key without involving the leader or any peer,
 for repairing one node by hand. Works on any node. The row keeps the version
 it had (0 for a new key), so it is not replicated: the next write of the same
 key from the leader replaces it, and `pgbully.kv_reset()` clears it. Returns
@@ -499,38 +419,30 @@ WHERE  NOT deleted
 ORDER  BY key;
 ```
 
-It is marked as extension configuration, so `pg_dump` includes its contents.
-Write to it only through the functions above — a direct `INSERT` is not
-replicated and does not move the version counter.
+`pgbully.kv` and the one-row `pgbully.kv_state` (`high_water`, `synced`,
+`reset_version`) are marked as extension configuration, so `pg_dump`
+includes their contents. Write to them only through the functions above: a
+direct `INSERT` is not replicated and does not move the version counter.
 
 Writes the leader has sent but not committed sit in `pgbully.kv_pending`
 (`key`, `value`, `deleted`, `version`, `term`, `held_at`) on each follower
-until they are settled. Nothing reads it but the store itself; it is there to
-look at, and is not dumped.
+until they are settled; see
+[pending rows](../concepts/replication.md#pending-rows). Nothing reads it but
+the store itself; it is there to look at, and is not dumped.
 
 ---
 
 ## The replicated log
 
 An ordered log of text entries, owned by the leader and copied to every
-member, for cluster-scoped events that need an agreed order.
-
-| | |
-|---|---|
-| **Appends** | Accepted **only on the leader**, like key/value writes. Entries are numbered densely from 1 and carry the term they were written in. |
-| **Not transactional** | The leader stores each entry in a transaction of its own before it sends it anywhere, so an append takes effect at once and stays even if the calling transaction rolls back, exactly like `nextval()`. That is what keeps the numbering dense and every member's copy identical to the leader's. |
-| **Replication** | The appending backend pushes the entry to every reachable member. A member refuses an entry from a sender whose term is older than its own, so a deposed leader cannot write through it; where it already holds a different entry at the same index it keeps the one with the higher term. |
-| **Commit** | An entry is committed once a majority of the configured members, the leader included, holds it. The leader then tells the members that took it. |
-| **Catch-up** | The leader advertises its last index on every heartbeat. A follower that is behind pulls what it is missing before answering a read, or at once with `log_sync_with_leader()`. A push that was lost is pulled even after later pushes arrived. |
-| **New leaders** | Bully elects the highest reachable id, not the member with the longest log, so before its first append in a term a new leader pulls every entry it lacks from the members it can reach. |
-| **Applied index** | How far the application has consumed the log. It is this node's own bookkeeping, kept in `pgbully.log_state`, survives restarts, and is part of the caller's transaction. |
-
-> **What "committed" means here.** A committed entry is held by a majority.
-> But leadership is decided by id, not by who holds the most entries, so a
-> network partition can elect a leader on each side, and an entry that only
-> the losing side committed is replaced when the partition heals. Treat the
-> log as an ordered event stream that survives the loss of a minority of
-> members, not as a consensus log.
+member, for cluster-scoped events that need an agreed order. Appends are
+accepted only on the leader, numbered densely from 1, and stamped with the
+term. An append takes effect at once, in a transaction of its own, and is
+not undone if the calling transaction rolls back. An entry is committed once
+a majority of the members holds it. How the log replicates and what
+"committed" does and does not promise is explained under
+[the replicated log](../concepts/replication.md#the-replicated-log) in
+replication.
 
 ### `pgbully.replicate_entry(entry_data text) → boolean`
 
@@ -580,50 +492,17 @@ One row, the same from both:
 
 Pull from the leader now. `true` if this node then holds every entry the
 leader has advertised, or is the leader; `false` if no leader is reachable.
+On the leader it pulls nothing: a new leader fills its log before its first
+append in a term.
 
 ### `pgbully.get_applied_index() → bigint` and `pgbully.record_applied_index(index bigint) → void`
 
 Read the persisted applied index (0 until something is recorded), or set it
 outright, marking the committed entries up to it applied.
 
-The entries are in `pgbully.log`, which every role may read. Appends, commit
-and apply are superuser-only by default; the reads and the stats are granted
-to `PUBLIC`.
-
----
-
-## Permissions
-
-`EXECUTE` is revoked from `PUBLIC` on every function, then granted back on
-the read-only ones: `pgbully.get_cluster_status`, `get_nodes`,
-`get_nodes_from_raft`, `get_nodes_json`, `get_worker_state`, `get_version`,
-`get_leader`, `get_term`, `get_queue_status`, `is_leader`, `kv_get`,
-`kv_exists`, `kv_list_keys` and `kv_get_stats`. Everything else is left to
-superusers: the functions that change cluster state (`pgbully.init`,
-`pgbully.add_node`, `pgbully.remove_node`), the two that change how the node
-behaves or reports (`pgbully.set_debug`, `pgbully.test`), and the key/value
-writers, including `kv_sync`, `kv_put_local` and `kv_delete_local`.
-
-A key/value read on a follower that has fallen behind normally pulls the
-missing rows from the leader first. That writes to `pgbully.kv`, so in a
-read-only transaction, or for a role without write access to the table, the
-read answers from the local copy instead, which may be stale.
-
-Grant explicitly if your control plane connects as a non-superuser:
-
-```sql
-GRANT EXECUTE ON FUNCTION pgbully.add_node(integer, text, integer) TO ctrl;
-GRANT EXECUTE ON FUNCTION pgbully.remove_node(integer)             TO ctrl;
-```
-
----
-
-## NULL arguments
-
-Every function above that takes arguments, except `pgbully.kv_put()` and
-`pgbully.kv_delete()`, is declared `STRICT`: pass `NULL` for any argument and
-it returns `NULL` without doing anything. `pgbully.kv_put(key, NULL)` stores
-a `NULL` value, and `pgbully.kv_delete(NULL)` returns `false`.
+The entries are in `pgbully.log` (`log_index`, `term`, `data`, `committed`,
+`applied`, `created_at`) and the applied index in the one-row
+`pgbully.log_state`; both are dumped by `pg_dump`.
 
 ---
 

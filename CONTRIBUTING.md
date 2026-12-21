@@ -12,7 +12,7 @@ participating you agree to uphold it.
 
 ```bash
 git clone https://github.com/pgElephant/pgbully
-cd pgBully
+cd pgbully
 make PG_CONFIG=/path/to/pg_config
 sudo make install PG_CONFIG=/path/to/pg_config
 ```
@@ -31,21 +31,10 @@ make installcheck PG_CONFIG=/path/to/pg_config
 
 ## Project layout
 
-| Path | Purpose |
-|---|---|
-| `src/pgbully.c` | module init, hooks, worker registration |
-| `src/config.c` | GUCs and `pgbully.nodes` parsing |
-| `src/shmem.c` | shared-memory control block lifecycle |
-| `src/transport.c` | libpq peer transport |
-| `src/worker.c` | background worker + Bully state machine |
-| `src/rpc.c` | SQL-callable RPC handlers + monitoring functions |
-| `src/cluster_api.c` | the cluster-manager API |
-| `include/pgbully.h` | shared state, GUCs, cross-module prototypes |
-| `include/compat.h` | cross-version (PG 15–18) shims |
-| `sql/` | extension install script |
-| `t/` | TAP suites (`make installcheck`) |
-| `test/` | dependency-free shell integration test |
-| `docs/` | documentation |
+The source layout is described in
+[docs/development/building.md](docs/development/building.md#layout), and
+how the parts fit together in
+[docs/concepts/architecture.md](docs/concepts/architecture.md).
 
 ## Coding standards
 
@@ -62,11 +51,16 @@ make installcheck PG_CONFIG=/path/to/pg_config
 - The build runs with `-Wall`; submissions must compile cleanly with no new
   warnings.
 - Guard all shared-memory access with `PgbShared->lock`.
+- Add every new SQL function to the privilege block at the end of
+  `sql/pgbully--1.0.sql`.
 
 ## Submitting changes
 
 1. Fork and create a topic branch.
-2. Make your change with a clear, focused commit history.
+2. Make your change with a clear, focused commit history. Each commit
+   message starts with `Issue (#N): <imperative summary ending with a
+   period.>` and has a PostgreSQL-style prose body; see
+   [docs/development/contributing.md](docs/development/contributing.md#commit-messages).
 3. Add or update a test that demonstrates the change.
 4. Update `docs/` and `CHANGELOG.md` (the `[Unreleased]` section) as needed.
 5. Open a pull request describing the motivation and approach. Fill out the PR
