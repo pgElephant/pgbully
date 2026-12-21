@@ -21,6 +21,7 @@
 
 #include "fmgr.h"
 #include "funcapi.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "storage/lwlock.h"
 #include "utils/builtins.h"
@@ -85,6 +86,19 @@ command_slot(int64 id)
 }
 
 /*
+ * Copy src into a fixed buffer of dstsize bytes, cutting it at a character
+ * boundary so that a multibyte character is never split in half.
+ */
+static void
+copy_clipped(char *dst, const char *src, size_t dstsize)
+{
+    int         len = pg_mbcliplen(src, strlen(src), (int) dstsize - 1);
+
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+/*
  * Record the start of a command and return its id.  key is NULL for a
  * membership change; node_id is 0 for a key/value command.  Shared memory
  * must already be attached.
@@ -108,7 +122,7 @@ pgbully_command_begin(PgbCmdType type, int32 node_id, const char *key)
     cmd->status = PGB_CMD_PENDING;
     cmd->node_id = node_id;
     if (key != NULL)
-        strlcpy(cmd->key, key, sizeof(cmd->key));
+        copy_clipped(cmd->key, key, sizeof(cmd->key));
     strlcpy(cmd->client_id, client_id, sizeof(cmd->client_id));
     LWLockRelease(PgbCtl->lock);
 
@@ -133,7 +147,7 @@ pgbully_command_finish(int64 id, PgbCmdStatus status, const char *error)
     {
         cmd->status = status;
         if (error != NULL)
-            strlcpy(cmd->error, error, sizeof(cmd->error));
+            copy_clipped(cmd->error, error, sizeof(cmd->error));
     }
     LWLockRelease(PgbCtl->lock);
 }
@@ -159,7 +173,7 @@ pgbully_command_report(int64 id, PgbCmdStatus status, const char *message,
     {
         cmd->status = status;
         if (message != NULL)
-            strlcpy(cmd->error, message, sizeof(cmd->error));
+            copy_clipped(cmd->error, message, sizeof(cmd->error));
         else
             cmd->error[0] = '\0';
         cmd->version = version;

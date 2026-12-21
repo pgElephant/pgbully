@@ -51,6 +51,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a removed node cannot take the cluster over (#15).
 
 ### Fixed
+- `get_command_status()` no longer returns a key or message cut in the
+  middle of a multibyte character (#43).
 - A new leader takes the newest membership list any reachable member holds
   before it builds a change, so a change it missed is no longer undone
   (#33).

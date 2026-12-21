@@ -51,7 +51,8 @@ sub sqlstate_of
 for my $i (0 .. 1)
 {
     my $node = PostgreSQL::Test::Cluster->new("pgbc$i");
-    $node->init;
+    # UTF8, so the test of a long multibyte key below means something.
+    $node->init(extra => ['--encoding=UTF8', '--locale=C']);
     push @nodes, $node;
     push @ports, $node->port;
 }
@@ -465,6 +466,23 @@ is($n1->safe_psql('postgres', 'SELECT state FROM pgbully.get_cluster_status()'),
 is($n1->safe_psql('postgres',
         qq{SELECT "status" FROM pgbully.member_list WHERE "memberID" = '2'}),
     'unavailable', 'the stopped node shows as unavailable');
+
+# ---------------------------------------------------------------------------
+# 8. A long multibyte key is cut at a character boundary
+#
+# get_command_status() keeps the key in a fixed-size buffer.  Cutting it
+# byte-wise would split a two-byte character and return invalid text.
+# ---------------------------------------------------------------------------
+my $mbkey = "repeat(U&'\\00E9', 200)";
+$n1->safe_psql('postgres', qq{
+SET pgbully.kv_write_timeout = 100;
+SELECT pgbully.kv_put($mbkey, 'v');
+});
+is($n1->safe_psql('postgres', qq{
+SELECT octet_length(key) % 2 = 0 AND starts_with($mbkey, key)
+FROM pgbully.get_command_status()
+WHERE command_id = (SELECT max(command_id) FROM pgbully.get_command_status())}),
+    't', 'a long multibyte key is truncated between characters');
 
 $n1->stop('immediate');
 
