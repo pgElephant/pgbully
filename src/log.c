@@ -632,7 +632,8 @@ may_write_log(void)
 /*
  * Pull whatever this follower is missing from the leader, and the commit
  * state of what it already holds.  Caller must be inside SPI.  Returns true
- * if it now holds every entry the leader had advertised.
+ * if it now holds every entry the leader had advertised.  An index
+ * advertised by an earlier leader, or in an earlier term, is not counted.
  */
 static bool
 log_catch_up(void)
@@ -654,7 +655,7 @@ log_catch_up(void)
     leader_id = PgbCtl->leader_id;
     from = Min(Max(PgbCtl->log_synced, deferred_log.synced),
                Max(PgbCtl->log_commit_index, deferred_log.commit));
-    advertised = PgbCtl->leader_log_index;
+    advertised = pgbully_advertised_current() ? PgbCtl->leader_log_index : 0;
     if (leader_id != PGBULLY_NO_LEADER && leader_id != PgbCtl->my_node_id)
     {
         for (i = 0; i < PgbCtl->npeers; i++)
@@ -726,6 +727,7 @@ log_freshen(void)
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     behind = (PgbCtl->state != PGB_LEADER &&
+              pgbully_advertised_current() &&
               PgbCtl->leader_log_index > Max(PgbCtl->log_synced,
                                              deferred_log.synced));
     LWLockRelease(PgbCtl->lock);

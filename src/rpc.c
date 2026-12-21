@@ -306,14 +306,6 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     PgbCtl->heartbeats_recv++;
     mark_peer_seen(leader);
 
-    /*
-     * Remember how far ahead the leader's key/value store is.  A reader on
-     * this node compares the two and catches up before answering.
-     */
-    if (leader != PgbCtl->my_node_id && leader_kv > PgbCtl->leader_kv_version)
-        PgbCtl->leader_kv_version = leader_kv;
-    if (leader != PgbCtl->my_node_id && leader_log > PgbCtl->leader_log_index)
-        PgbCtl->leader_log_index = leader_log;
     our_kv = PgbCtl->kv_version;
 
     if (term > PgbCtl->term)
@@ -339,6 +331,32 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     leader_behind = (leader != PgbCtl->my_node_id && our_kv > leader_kv);
     following = (term == PgbCtl->term && PgbCtl->leader_id == leader &&
                  leader != PgbCtl->my_node_id);
+
+    /*
+     * Remember how far ahead the leader's key/value store and log are.  A
+     * reader on this node compares them with its own and catches up before
+     * answering.  Only the leader we now follow, at our term, is believed: a
+     * stale or deposed leader can advertise versions the current leader
+     * never wrote, and a follower trusting them would mark itself synced
+     * past rows that do not exist yet.  A new leader or term starts afresh.
+     */
+    if (following)
+    {
+        if (PgbCtl->leader_adv_id != leader || PgbCtl->leader_adv_term != term)
+        {
+            PgbCtl->leader_adv_id = leader;
+            PgbCtl->leader_adv_term = term;
+            PgbCtl->leader_kv_version = leader_kv;
+            PgbCtl->leader_log_index = leader_log;
+        }
+        else
+        {
+            if (leader_kv > PgbCtl->leader_kv_version)
+                PgbCtl->leader_kv_version = leader_kv;
+            if (leader_log > PgbCtl->leader_log_index)
+                PgbCtl->leader_log_index = leader_log;
+        }
+    }
 
     /* Bring the membership into line with the leader's, either way. */
     if (following &&

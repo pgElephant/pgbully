@@ -215,6 +215,16 @@ typedef struct PgbShared
     int64           leader_kv_version;  /* last version the leader advertised */
     bool            kv_seeded;          /* kv_version re-read from the table */
 
+    /*
+     * The leader and term that leader_kv_version and leader_log_index were
+     * advertised by.  They are recorded only from the current leader at the
+     * current term, and mean nothing once either changes: a deposed leader
+     * may have advertised versions the new one never wrote.  See
+     * pgbully_advertised_current().
+     */
+    int32           leader_adv_id;
+    int64           leader_adv_term;
+
     int32           npeers;
     PgbPeer         peers[PGBULLY_MAX_NODES];
 
@@ -323,6 +333,20 @@ extern void pgbully_data_path(char *buf, const char *file); /* MAXPGPATH */
 extern void pgbully_inflight_note(int64 version);
 extern void pgbully_inflight_clear(void);
 extern int64 pgbully_kv_advertised(void);
+
+/*
+ * True if leader_kv_version and leader_log_index were advertised by the
+ * node that leads now, in the current term.  Until that leader's first
+ * heartbeat they say nothing about what it holds.  Caller holds
+ * PgbCtl->lock.
+ */
+static inline bool
+pgbully_advertised_current(void)
+{
+    return PgbCtl->leader_id != PGBULLY_NO_LEADER &&
+        PgbCtl->leader_adv_id == PgbCtl->leader_id &&
+        PgbCtl->leader_adv_term == PgbCtl->term;
+}
 
 /* ---- config.c ---- */
 extern void pgbully_define_gucs(void);

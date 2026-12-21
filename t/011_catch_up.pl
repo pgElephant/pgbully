@@ -201,6 +201,28 @@ ok(wait_for($n1,
         "y=$vy,z=$vz", 'follower after race'),
     'the follower ends up with both writes');
 
+# ---------------------------------------------------------------------------
+# 3. Only the current leader's advertised version and log index are believed
+# ---------------------------------------------------------------------------
+# A heartbeat from an older term -- a deposed leader that has not noticed
+# yet -- advertises far more than the cluster holds.  Believing it, the
+# follower would mark itself synced up to that, and never fetch the writes
+# that later fill the gap.
+my $term = $n1->safe_psql('postgres', 'SELECT pgbully.get_term()');
+$n1->safe_psql('postgres',
+    'SELECT pgbully.rpc_heartbeat(2, ' . ($term - 1) . ', 1000, 1000)');
+$n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
+is($n1->safe_psql('postgres', 'SELECT pgbully.log_sync_with_leader()'),
+    't', 'a stale heartbeat does not leave the follower\'s log looking behind');
+
+rpc_block($n1, 'rpc_kv_apply', $row_args);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('late', 'gap')");
+rpc_resume($n1, 'rpc_kv_apply', $row_args);
+usleep(600_000);
+
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('late')"),
+    'gap', 'a write pushed after a stale heartbeat is still caught up');
+
 $_->stop('immediate') for @nodes;
 
 done_testing();

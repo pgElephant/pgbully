@@ -51,6 +51,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a removed node cannot take the cluster over (#15).
 
 ### Fixed
+- A follower believes only the key/value version and log index advertised
+  by the current leader in the current term, and forgets them when either
+  changes, so a heartbeat from a deposed leader can no longer make it count
+  itself complete past rows that do not exist yet, nor make every log read
+  catch up for nothing (#37).
 - `kv_reset()` racing other writers no longer rewinds the leader's version
   counter and hands out the same version twice; applying a reset never
   lowers a node's version or contiguous mark (#36).

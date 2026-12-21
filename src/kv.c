@@ -482,8 +482,6 @@ apply_reset(int64 version)
         PgbCtl->kv_synced = version;
     if (version > PgbCtl->kv_reset_version)
         PgbCtl->kv_reset_version = version;
-    if (version > PgbCtl->leader_kv_version || PgbCtl->state == PGB_LEADER)
-        PgbCtl->leader_kv_version = version;
     PgbCtl->kv_seeded = true;
     LWLockRelease(PgbCtl->lock);
 }
@@ -1274,6 +1272,7 @@ catch_up(bool force)
     int64       from;
     int64       fetch_from;
     int64       advertised;
+    int64       settled;
     int32       leader_id;
     bool        found = false;
     void       *raw = NULL;
@@ -1285,7 +1284,7 @@ catch_up(bool force)
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     leader_id = PgbCtl->leader_id;
     from = Max(PgbCtl->kv_synced, deferred_marks.synced);
-    advertised = PgbCtl->leader_kv_version;
+    advertised = pgbully_advertised_current() ? PgbCtl->leader_kv_version : 0;
     if (leader_id != PGBULLY_NO_LEADER && leader_id != PgbCtl->my_node_id)
     {
         for (i = 0; i < PgbCtl->npeers; i++)
@@ -1323,6 +1322,18 @@ catch_up(bool force)
     res = (PGresult *) raw;
     n = PQntuples(res);
 
+    /*
+     * How far this node holds every version once the answer is applied.  The
+     * leader we just asked had settled everything up to what it advertised
+     * before we asked, so all of that is here now: a version missing from
+     * the answer belonged to a key written again since, or to a write that
+     * was rolled back.  Past that, only what the answer shows without a gap
+     * counts; a missing version there may belong to a transaction still
+     * open on the leader.  advertised is 0 when it did not come from this
+     * leader in this term, and then only the answer counts.
+     */
+    settled = Max(from, advertised);
+
     for (i = 0; i < n; i++)
     {
         const char *key = PQgetvalue(res, i, 0);
@@ -1335,11 +1346,19 @@ catch_up(bool force)
         {
             if (!before_reset(version))
                 apply_reset(version);
+            /* Nothing older than a reset matters any more. */
+            if (version > settled)
+                settled = version;
         }
-        else if (!before_reset(version))
+        else
         {
-            store_row(key, value, deleted, version, 0);
-            settle_pending(key, version);
+            if (!before_reset(version))
+            {
+                store_row(key, value, deleted, version, 0);
+                settle_pending(key, version);
+            }
+            if (version == settled + 1)
+                settled = version;
         }
         if (version > highest)
             highest = version;
@@ -1353,16 +1372,9 @@ catch_up(bool force)
     PgbCtl->repl_received += n;
     LWLockRelease(PgbCtl->lock);
 
-    /*
-     * The leader had everything up to what it advertised before we asked, so
-     * this node now does too: a version missing from the answer belonged to
-     * a key that has since been written again.
-     */
-    if (advertised > highest)
-        highest = advertised;
-    if (highest > from)
-        raise_marks(0, highest, 0);
-    defer_marks(highest, highest, 0);
+    if (settled > from)
+        raise_marks(0, settled, 0);
+    defer_marks(highest, settled, 0);
 
     if (n > 0)
     {
@@ -1611,6 +1623,7 @@ freshen(void)
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     behind = (PgbCtl->state != PGB_LEADER &&
+              pgbully_advertised_current() &&
               PgbCtl->leader_kv_version > Max(PgbCtl->kv_synced,
                                               deferred_marks.synced));
     LWLockRelease(PgbCtl->lock);

@@ -146,6 +146,13 @@ count as held only once that transaction commits: a rollback, or a
 rollback to a savepoint, takes them away and leaves the member behind, and
 the next read pulls them again.
 
+A member believes only what the current leader advertises in the current
+term. A deposed leader that has not noticed yet may advertise versions the
+new leader never wrote; after a new leader or term, a member waits for that
+leader's own heartbeat. It counts itself complete up to what the leader it
+pulled from had advertised, plus whatever the answer shows without a gap,
+and no further.
+
 ### New leaders
 
 Because the highest id wins, a node that was down while the cluster kept
@@ -239,9 +246,10 @@ behind, measured from the highest index below which it holds every entry,
 pulls what it is missing with `rpc_log_since()` before answering
 `log_get_entry()`, or at once with `log_sync_with_leader()`. As with the
 store, the pull is skipped in a read-only transaction or for a role that
-cannot write `pgbully.log`, and the pull runs in a transaction of its own
-where it can, otherwise in the reader's, whose commit the entries then wait
-for.
+cannot write `pgbully.log`, the pull runs in a transaction of its own where
+it can, otherwise in the reader's, whose commit the entries then wait for,
+and only the index the current leader advertises in the current term is
+believed.
 
 ### New leaders
 
