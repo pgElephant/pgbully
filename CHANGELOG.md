@@ -51,6 +51,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a removed node cannot take the cluster over (#15).
 
 ### Fixed
+- `kv_reset()` racing other writers no longer rewinds the leader's version
+  counter and hands out the same version twice; applying a reset never
+  lowers a node's version or contiguous mark (#36).
 - A key/value or log read on a follower whose transaction rolls back no
   longer leaves the follower permanently behind.  A read now catches up in
   a transaction of its own, over a loopback connection, where it can;

@@ -455,10 +455,12 @@ defer_marks(int64 version, int64 synced, int64 reset)
  * remember the reset, durably, so that no older row is ever let back in.
  * Rows newer than the reset stay: they may have arrived first.
  *
- * The reset takes the leader's version rather than bumping our own.  It is
- * the leader declaring a new baseline and has to win outright: a node left
- * holding a higher version would otherwise decide the leader was behind and
- * push the emptied rows straight back.  Caller must be inside SPI.
+ * The reset carries the leader's version, and a node holding less is raised
+ * to it, so that it stops looking behind.  Nothing is ever lowered, though:
+ * on the leader the version was taken before the deletes above, which can
+ * wait behind other writers' row locks, and every version handed out in the
+ * meantime is still in use.  Rewinding the counter would hand those out a
+ * second time.  Caller must be inside SPI.
  */
 static void
 apply_reset(int64 version)
@@ -474,8 +476,10 @@ apply_reset(int64 version)
     raise_marks(version, version, version);
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
-    PgbCtl->kv_version = version;
-    PgbCtl->kv_synced = version;
+    if (version > PgbCtl->kv_version)
+        PgbCtl->kv_version = version;
+    if (version > PgbCtl->kv_synced)
+        PgbCtl->kv_synced = version;
     if (version > PgbCtl->kv_reset_version)
         PgbCtl->kv_reset_version = version;
     if (version > PgbCtl->leader_kv_version || PgbCtl->state == PGB_LEADER)

@@ -165,6 +165,42 @@ foreach my $case (@cases[0 .. 2])
         "e$idx", "and it is in the follower's log");
 }
 
+# ---------------------------------------------------------------------------
+# 2. kv_reset() racing other writers never hands out a version twice
+# ---------------------------------------------------------------------------
+# The reset takes its version, then waits for a row lock held by an open
+# write; a write that starts meanwhile takes the next version.  Applying the
+# reset must not rewind the counter to the reset's own version.
+my $locks = "SELECT count(*) FROM pg_stat_activity"
+  . " WHERE wait_event_type = 'Lock' AND query LIKE '%pgbully.kv_%'";
+
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('x', '1')");
+
+my $sa = $n2->background_psql('postgres');
+$sa->query_safe('BEGIN');
+$sa->query_safe("SELECT pgbully.kv_put('x', '2')");
+
+my $sb = $n2->background_psql('postgres');
+$sb->query_until(qr/started/, "\\echo started\nSELECT pgbully.kv_reset();\n");
+ok(wait_for($n2, $locks, '1', 'reset waits'), 'kv_reset() waits behind an open write');
+
+# Another key, so it does not wait: it takes the version after the reset's.
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('y', '1')");
+
+$sa->query_safe('COMMIT');
+ok(wait_for($n2, $locks, '0', 'reset done'), 'the reset finishes once the write commits');
+$sb->quit;
+$sa->quit;
+
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('z', '1')");
+my $vy = $n2->safe_psql('postgres', "SELECT version FROM pgbully.kv WHERE key = 'y'");
+my $vz = $n2->safe_psql('postgres', "SELECT version FROM pgbully.kv WHERE key = 'z'");
+cmp_ok($vz, '>', $vy, "a write after the reset gets a new version (y=$vy, z=$vz)");
+ok(wait_for($n1,
+        "SELECT string_agg(key || '=' || version, ',' ORDER BY key) FROM pgbully.kv WHERE NOT deleted",
+        "y=$vy,z=$vz", 'follower after race'),
+    'the follower ends up with both writes');
+
 $_->stop('immediate') for @nodes;
 
 done_testing();

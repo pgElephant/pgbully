@@ -165,9 +165,11 @@ missed it receives it first when it next catches up (`rpc_kv_since()` sends
 it as a row with an empty key) and drops its rows before taking newer ones.
 Every node remembers the version of the last reset it applied
 (`pgbully.kv_state.reset_version`) and refuses any row older than that, so a
-member that has not caught up yet cannot push the dropped rows back. A reset
-is the leader declaring a new baseline, so every member adopts the leader's
-version rather than keeping its own.
+member that has not caught up yet cannot push the dropped rows back. A
+member that holds less than the reset's version is raised to it, but no
+node ever lowers its version: on the leader, a reset that waits for other
+writers' row locks must not hand out again the versions they took
+meanwhile.
 
 ### What the key/value store guarantees
 
