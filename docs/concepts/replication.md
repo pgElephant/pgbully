@@ -31,10 +31,14 @@ partition case.
 `kv_put()` and `kv_delete()` run only on the leader; on a follower they raise
 an error that names the leader, rather than forwarding the write. Each write
 takes the next **version** from a counter in shared memory and is stamped
-with the current **term**. The highest version issued or applied is also
-kept in `pgbully.kv_state.high_water`, so a restart, a `kv_reset()` or a
-`kv_compact()` never makes the counter reuse a number. A deletion is stored
-as a tombstone row so that it replicates like any other write.
+with the current **term**. After a restart the counter starts again from
+the highest version in `pgbully.kv` or in `pgbully.kv_state.high_water`,
+whichever is greater. `kv_reset()`, `kv_compact()` and `kv_delete_local()`
+record there the highest version of the rows they remove, so the counter
+never reuses a number. Ordinary writes do not touch `pgbully.kv_state`, so
+concurrent writers on the leader do not wait for one another there. A
+deletion is stored as a tombstone row so that it replicates like any other
+write.
 
 A member applies a row only if its term is at least the member's own and its
 version is higher than the version the member holds for that key. A deposed
@@ -114,7 +118,12 @@ that row is not yet visible to fetch.
 A member measures how far behind it is from its **contiguous mark**, the
 highest version below which it holds every row (`pgbully.kv_state.synced`),
 not from the highest version it holds. So a push that was lost is still
-pulled after later pushes arrived. The mark survives a restart.
+pulled after later pushes arrived. The mark survives a restart. It is
+persisted without waiting: a push or catch-up that finds the
+`pgbully.kv_state` row held by another open transaction leaves the mark to
+a later one, so an idle transaction that caught up never blocks the
+leader's pushes. A mark persisted a little behind only makes a restarted
+member fetch a few rows again.
 
 A member that is behind pulls the missing rows from the leader with
 `rpc_kv_since()`:

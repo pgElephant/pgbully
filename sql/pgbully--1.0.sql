@@ -521,10 +521,11 @@ CREATE INDEX kv_version_idx ON pgbully.kv (version);
 
 SELECT pg_catalog.pg_extension_config_dump('pgbully.kv', '');
 
--- Replication state that must outlive the rows: the highest version this node
--- has issued or applied.  kv_reset() and kv_compact() remove rows, and without
--- this a restart would seed the version counter from what is left and reuse
--- numbers the followers already hold.  One row at most.
+-- Replication state that must outlive the rows.  kv_reset(), kv_compact() and
+-- kv_delete_local() remove rows, and record here the highest version they
+-- remove; without that a restart would seed the version counter from what is
+-- left and reuse numbers the followers already hold.  Ordinary writes do not
+-- touch it, so that they do not queue on its one row.  One row at most.
 CREATE TABLE pgbully.kv_state (
     id          boolean     PRIMARY KEY DEFAULT true CHECK (id),
     high_water  bigint      NOT NULL DEFAULT 0,

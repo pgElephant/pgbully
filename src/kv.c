@@ -153,11 +153,13 @@ require_leader(const char *what)
  * to seed the shared counter after a restart, since the worker cannot read
  * the tables.
  *
- * The rows alone are not enough: kv_reset() empties the table and
- * kv_compact() drops tombstones, so max(version) can be far below the version
- * the cluster has reached.  Seeding from it would hand out version numbers
- * the followers already hold, and they would ignore every new write.
- * pgbully.kv_state keeps the high-water mark across both.
+ * The rows alone are not enough: kv_reset() empties the table, kv_compact()
+ * drops tombstones and kv_delete_local() drops a row, so max(version) can be
+ * far below the version the cluster has reached.  Seeding from it would hand
+ * out version numbers the followers already hold, and they would ignore
+ * every new write.  Each of those records the highest version it removes in
+ * pgbully.kv_state, and the seed is the greater of the two.  Ordinary writes
+ * leave pgbully.kv_state alone; see raise_marks().
  */
 static int64
 max_stored_version(int64 *synced, int64 *reset)
@@ -260,27 +262,81 @@ next_version(void)
  * Persist the marks: raise the high-water mark to at least high, the
  * contiguous mark to at least synced and the last reset to at least reset.
  * Pass 0 to leave one alone.  Caller must be inside SPI.
+ *
+ * pgbully.kv_state is a single row, and a row lock is held until the
+ * transaction ends, so the way it is written decides who waits for whom.
+ * Writing it from every key/value write would serialize the leader's writers
+ * and, on a follower, let one idle transaction that caught up block every
+ * push from the leader.  So:
+ *
+ *   - the row is not touched, and so not locked, when it already holds as
+ *     much;
+ *   - the high-water mark and the last reset are needed for correctness, so
+ *     they are written and waited for.  Only kv_reset(), kv_compact() and
+ *     kv_delete_local() raise them, rarely; an ordinary write does not, since
+ *     the version it stores in pgbully.kv already counts towards the seed;
+ *   - the contiguous mark only saves a restarted follower from fetching rows
+ *     again, and a lower one is always safe, so it is written only when no
+ *     one else holds the row, and never waited for.  The transaction that
+ *     holds it, or a later push, persists a mark at least as far along.
  */
 static void
 raise_marks(int64 high, int64 synced, int64 reset)
 {
     Oid         types[3] = {INT8OID, INT8OID, INT8OID};
     Datum       values[3];
+    int         rc;
 
     values[0] = Int64GetDatum(high);
     values[1] = Int64GetDatum(synced);
     values[2] = Int64GetDatum(reset);
+
+    rc = SPI_execute_with_args(
+        "SELECT 1 FROM pgbully.kv_state"
+        " WHERE high_water >= $1 AND synced >= $2 AND reset_version >= $3",
+        3, types, values, NULL, false, 1);
+    if (rc == SPI_OK_SELECT && SPI_processed == 1)
+        return;
+
+    if (high > 0 || reset > 0)
+    {
+        SPI_execute_with_args(
+            "INSERT INTO pgbully.kv_state AS s (high_water, synced, reset_version)"
+            " VALUES ($1, $2, $3)"
+            " ON CONFLICT (id) DO UPDATE"
+            "    SET high_water = greatest(s.high_water, excluded.high_water),"
+            "        synced = greatest(s.synced, excluded.synced),"
+            "        reset_version = greatest(s.reset_version, excluded.reset_version)"
+            "  WHERE excluded.high_water > s.high_water"
+            "     OR excluded.synced > s.synced"
+            "     OR excluded.reset_version > s.reset_version",
+            3, types, values, NULL, false, 0);
+        return;
+    }
+
+    /*
+     * Locking a row that a concurrent transaction has changed since this
+     * one's snapshot is a serialization failure under REPEATABLE READ, so
+     * there the contiguous mark is left for a later write to persist.
+     */
+    if (synced <= 0 || IsolationUsesXactSnapshot())
+        return;
+
     SPI_execute_with_args(
-        "INSERT INTO pgbully.kv_state AS s (high_water, synced, reset_version)"
-        " VALUES ($1, $2, $3)"
-        " ON CONFLICT (id) DO UPDATE"
-        "    SET high_water = greatest(s.high_water, excluded.high_water),"
-        "        synced = greatest(s.synced, excluded.synced),"
-        "        reset_version = greatest(s.reset_version, excluded.reset_version)"
-        "  WHERE excluded.high_water > s.high_water"
-        "     OR excluded.synced > s.synced"
-        "     OR excluded.reset_version > s.reset_version",
-        3, types, values, NULL, false, 0);
+        "UPDATE pgbully.kv_state SET synced = $1"
+        " WHERE synced < $1"
+        "   AND id = (SELECT id FROM pgbully.kv_state WHERE synced < $1"
+        "             FOR UPDATE SKIP LOCKED)",
+        1, types + 1, values + 1, NULL, false, 0);
+    if (SPI_processed > 0)
+        return;
+
+    /* The row is created on first use. */
+    SPI_execute_with_args(
+        "INSERT INTO pgbully.kv_state (synced)"
+        " SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM pgbully.kv_state)"
+        " ON CONFLICT (id) DO NOTHING",
+        1, types + 1, values + 1, NULL, false, 0);
 }
 
 static void
@@ -404,12 +460,11 @@ store_row(const char *key, const char *value, bool deleted,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("pgbully: could not store key \"%s\"", key)));
 
-    if (SPI_processed > 0)
-    {
-        raise_high_water(version);
-        return true;
-    }
-    return false;
+    /*
+     * No need to raise the high-water mark: the row itself counts towards
+     * the seed until something removes it; see max_stored_version().
+     */
+    return SPI_processed > 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -1591,11 +1646,29 @@ pgbully_kv_compact(PG_FUNCTION_ARGS)
     cmd = pgbully_command_begin(PGB_CMD_KV_COMPACT, 0, NULL);
     PG_TRY();
     {
+        int         rc;
+
         SPI_connect();
-        SPI_execute_with_args("DELETE FROM pgbully.kv"
-                              " WHERE deleted AND version < $1",
-                              1, types, values, NULL, false, 0);
-        removed = SPI_processed;
+        rc = SPI_execute_with_args("WITH d AS (DELETE FROM pgbully.kv"
+                                   "            WHERE deleted AND version < $1"
+                                   "            RETURNING version)"
+                                   " SELECT count(*), coalesce(max(version), 0) FROM d",
+                                   1, types, values, NULL, false, 0);
+        if (rc == SPI_OK_SELECT && SPI_processed == 1)
+        {
+            bool        isnull;
+            int64       highest;
+
+            removed = (uint64) DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+                                                           SPI_tuptable->tupdesc,
+                                                           1, &isnull));
+            highest = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+                                                  SPI_tuptable->tupdesc,
+                                                  2, &isnull));
+            /* The versions go with the rows; keep the highest. */
+            if (highest > 0)
+                raise_high_water(highest);
+        }
         SPI_finish();
     }
     PG_CATCH();
@@ -1735,14 +1808,20 @@ pgbully_kv_delete_local(PG_FUNCTION_ARGS)
     SPI_connect();
     ensure_seeded();
     rc = SPI_execute_with_args(
-        "DELETE FROM pgbully.kv WHERE key = $1 RETURNING NOT deleted",
+        "DELETE FROM pgbully.kv WHERE key = $1 RETURNING NOT deleted, version",
         1, types, values, NULL, false, 0);
     if (rc == SPI_OK_DELETE_RETURNING && SPI_processed == 1)
     {
         bool        isnull;
+        int64       version;
 
         existed = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
                                              SPI_tuptable->tupdesc, 1, &isnull));
+        version = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+                                              SPI_tuptable->tupdesc, 2, &isnull));
+        /* The row's version goes with it; keep it as the high-water mark. */
+        if (version > 0)
+            raise_high_water(version);
     }
     SPI_finish();
 

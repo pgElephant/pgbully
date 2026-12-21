@@ -59,6 +59,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   to catch-up once `pgbully.kv_write_timeout` has passed or the session is
   asked to cancel; `kv_put()` and `kv_delete()` stop offering a
   transaction's writes to a peer they could not connect to (#39).
+- Key/value writes no longer lock the single `pgbully.kv_state` row until
+  they commit.  Concurrent `kv_put()` calls on the leader no longer wait
+  for one another, and an idle transaction on a follower that caught up no
+  longer blocks the leader's pushes.  Only `kv_reset()`, `kv_compact()` and
+  `kv_delete_local()` raise the high-water mark, the highest version of the
+  rows they remove; a follower's contiguous mark is persisted only when no
+  other transaction holds the row (#40).
 - A new leader takes the newest membership list any reachable member holds
   before it builds a change, so a change it missed is no longer undone
   (#33).
