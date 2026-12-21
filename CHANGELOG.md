@@ -7,6 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- A regression test, `t/007_api.pl`, that pins the SQL API: every function's
+  signature, result, volatility, strictness and privileges, and every view's
+  and table's columns, compared against `t/expected/api.out` (#17).
 - The `log_status`, `command_status` and `apply_queue_status` views (#5).
 - A replicated log: `replicate_entry()`, `log_append()`, `log_commit()`,
   `log_apply()`, `log_get_entry()`, `log_get_stats()`,

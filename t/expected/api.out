@@ -1,0 +1,244 @@
+== functions
+add_node(node_id integer, address text, port integer) returns boolean | volatile strict | -
+force_election() returns void | volatile | -
+get_applied_index() returns bigint | volatile | PUBLIC=EXECUTE
+get_apply_queue_stats(OUT queue_depth bigint, OUT queue_capacity integer, OUT entries_enqueued bigint, OUT entries_dequeued bigint, OUT dropped_queue_full bigint, OUT dropped_too_large bigint, OUT dropped_no_worker bigint, OUT entries_rejected bigint, OUT last_applied_index bigint, OUT retry_index bigint, OUT retry_attempts bigint, OUT command_queue_depth integer) returns record | volatile | PUBLIC=EXECUTE
+get_cluster_status() returns TABLE(node_id integer, current_term bigint, leader_id bigint, state text, num_nodes integer, messages_processed bigint, heartbeats_sent bigint, elections_triggered bigint) | volatile | PUBLIC=EXECUTE
+get_command_status() returns TABLE(command_id bigint, command_type text, status text, queued boolean, node_id integer, key text, client_id text, error_message text, version bigint, acked integer, needed integer) | volatile | PUBLIC=EXECUTE
+get_leader() returns bigint | volatile | PUBLIC=EXECUTE
+get_nodes() returns TABLE(node_id integer, address text, port integer, is_leader boolean) | volatile | PUBLIC=EXECUTE
+get_nodes_from_raft() returns text | volatile | PUBLIC=EXECUTE
+get_nodes_json() returns text | volatile | PUBLIC=EXECUTE
+get_queue_status() returns TABLE(cmd_position integer, command_type integer, node_id integer, address text, port integer, log_data text) | volatile | PUBLIC=EXECUTE
+get_term() returns bigint | volatile | PUBLIC=EXECUTE
+get_version() returns text | volatile | PUBLIC=EXECUTE
+get_worker_state() returns text | volatile | PUBLIC=EXECUTE
+init() returns boolean | volatile | -
+is_leader() returns boolean | volatile | PUBLIC=EXECUTE
+kv_compact() returns boolean | volatile | -
+kv_delete(key text) returns boolean | volatile | -
+kv_delete_local(key text) returns boolean | volatile strict | -
+kv_exists(key text) returns boolean | volatile strict | PUBLIC=EXECUTE
+kv_get(key text) returns text | volatile strict | PUBLIC=EXECUTE
+kv_get_stats() returns TABLE(num_entries integer, total_operations bigint, last_applied_index bigint, puts bigint, deletes bigint, gets bigint, active_entries integer, deleted_entries integer) | volatile | PUBLIC=EXECUTE
+kv_list_keys() returns text | volatile | PUBLIC=EXECUTE
+kv_put(key text, value text) returns boolean | volatile | -
+kv_put_local(key text, value text) returns boolean | volatile strict | -
+kv_reset() returns boolean | volatile | -
+kv_sync() returns bigint | volatile | -
+leader() returns integer | volatile | PUBLIC=EXECUTE
+log_append(term bigint, data text) returns boolean | volatile strict | -
+log_apply(index bigint) returns boolean | volatile strict | -
+log_commit(index bigint) returns boolean | volatile strict | -
+log_get_entry(index bigint) returns text | volatile strict | PUBLIC=EXECUTE
+log_get_replication_status() returns TABLE(log_size bigint, last_index bigint, commit_index bigint, last_applied bigint, replicated bigint, committed bigint, applied bigint, errors bigint) | volatile | PUBLIC=EXECUTE
+log_get_stats() returns TABLE(log_size bigint, last_index bigint, commit_index bigint, last_applied bigint, replicated bigint, committed bigint, applied bigint, errors bigint) | volatile | PUBLIC=EXECUTE
+log_sync_with_leader() returns boolean | volatile | -
+node_id() returns integer | volatile | PUBLIC=EXECUTE
+peers(OUT node_id integer, OUT conninfo text, OUT is_self boolean, OUT is_leader boolean, OUT reachable boolean, OUT last_seen timestamp with time zone) returns SETOF record | volatile | PUBLIC=EXECUTE
+record_applied_index(index bigint) returns void | volatile strict | -
+remove_node(node_id integer) returns boolean | volatile strict | -
+replicate_entry(entry_data text) returns boolean | volatile strict | -
+set_debug(enabled boolean) returns boolean | volatile strict | -
+state() returns text | volatile | PUBLIC=EXECUTE
+status(OUT node_id integer, OUT state text, OUT is_leader boolean, OUT leader_id integer, OUT term bigint, OUT heartbeat_age_ms bigint, OUT num_nodes integer, OUT elections_started bigint, OUT elections_won bigint, OUT heartbeats_recv bigint, OUT coordinators_recv bigint) returns record | volatile | PUBLIC=EXECUTE
+term() returns bigint | volatile | PUBLIC=EXECUTE
+test() returns boolean | volatile | -
+
+== internal functions (rpc_*)
+rpc_coordinator(leader_id integer, term bigint) returns bigint | volatile strict | -
+rpc_election(from_id integer) returns integer | volatile strict | -
+rpc_heartbeat(leader_id integer, term bigint, kv_version bigint, log_index bigint, member_term bigint, member_version bigint) returns bigint | volatile | -
+rpc_kv_apply(key text, value text, deleted boolean, version bigint, term bigint) returns bigint | volatile | -
+rpc_kv_discard(key text, version bigint) returns boolean | volatile strict | -
+rpc_kv_since(from_version bigint, OUT key text, OUT value text, OUT deleted boolean, OUT version bigint) returns SETOF record | volatile strict | -
+rpc_kv_stage(key text, value text, deleted boolean, version bigint, term bigint) returns bigint | volatile | -
+rpc_log_apply(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint) returns bigint | volatile strict | -
+rpc_log_since(from_index bigint, OUT log_index bigint, OUT term bigint, OUT data text, OUT committed boolean) returns SETOF record | volatile strict | -
+rpc_membership(OUT member_term bigint, OUT member_version bigint, OUT node_id integer, OUT conninfo text) returns SETOF record | volatile | -
+rpc_membership_apply(sender_term bigint, member_term bigint, member_version bigint, node_ids integer[], conninfos text[]) returns boolean | volatile strict | -
+rpc_ping() returns integer | volatile | -
+
+== views
+alarm_list | PUBLIC=SELECT
+    alarm text
+    memberID text
+apply_queue_status | PUBLIC=SELECT
+    queue_depth bigint
+    queue_capacity integer
+    entries_enqueued bigint
+    entries_dequeued bigint
+    dropped_queue_full bigint
+    dropped_too_large bigint
+    dropped_no_worker bigint
+    entries_rejected bigint
+    last_applied_index bigint
+    retry_index bigint
+    retry_attempts bigint
+    command_queue_depth integer
+auth_status | PUBLIC=SELECT
+    enabled text
+    revision text
+cluster | -
+    node_id integer
+    is_self boolean
+    is_leader boolean
+    reachable boolean
+    last_seen timestamp with time zone
+    conninfo text
+cluster_health | PUBLIC=SELECT
+    member text
+    isLeader text
+    isLearner text
+    health text
+cluster_info | PUBLIC=SELECT
+    clusterID text
+    memberCount text
+    leader text
+    raftTerm text
+    raftIndex text
+    raftAppliedIndex text
+cluster_overview | PUBLIC=SELECT
+    worker_state text
+    leader_id bigint
+    current_term bigint
+    state text
+    is_leader boolean
+    num_nodes integer
+    messages_processed bigint
+cluster_state | PUBLIC=SELECT
+    leader_id bigint
+    current_term bigint
+    state text
+    num_nodes integer
+    messages_processed bigint
+    heartbeats_sent bigint
+    elections_triggered bigint
+    node_id integer
+    address text
+    port integer
+    worker_status text
+    initialized boolean
+    is_leader boolean
+command_status | PUBLIC=SELECT
+    command_id bigint
+    command_type text
+    status text
+    queued boolean
+    node_id integer
+    key text
+    client_id text
+    error_message text
+endpoint_hashkv | PUBLIC=SELECT
+    endpoint text
+    hash text
+    hash_revision text
+endpoint_health | PUBLIC=SELECT
+    endpoint text
+    health text
+    took text
+endpoint_status | PUBLIC=SELECT
+    endpoint text
+    isLeader text
+    raftTerm text
+    raftIndex text
+    raftAppliedIndex text
+    dbSize text
+    leader text
+    leaderIndex text
+    uptime text
+kv_status | PUBLIC=SELECT
+    key text
+    value text
+    version text
+    create_revision text
+    mod_revision text
+kv_store_status | PUBLIC=SELECT
+    num_entries integer
+    active_entries integer
+    deleted_entries integer
+    total_operations bigint
+    puts bigint
+    gets bigint
+    deletes bigint
+    last_applied_index bigint
+    status text
+log_status | PUBLIC=SELECT
+    node_id integer
+    log_size bigint
+    last_index bigint
+    commit_index bigint
+    last_applied bigint
+    replicated bigint
+    committed bigint
+    applied bigint
+    errors bigint
+member_details | PUBLIC=SELECT
+    ID text
+    Name text
+    PeerURLs text
+    ClientURLs text
+    IsLeader text
+    IsLearner text
+member_list | PUBLIC=SELECT
+    memberID text
+    peerURLs text
+    clientURLs text
+    status text
+member_list_legacy | PUBLIC=SELECT
+    memberID text
+    peerURLs text
+    clientURLs text
+    status text
+nodes | PUBLIC=SELECT
+    node_id integer
+    address text
+    port integer
+    is_leader boolean
+    current_term bigint
+    state text
+snapshot_status | PUBLIC=SELECT
+    hash text
+    revision text
+    total_key text
+    total_size text
+    version text
+watch_status | PUBLIC=SELECT
+    watcher_id text
+    is_active text
+    watch_count text
+    watch_pending text
+worker_status | PUBLIC=SELECT
+    worker_state text
+    is_running boolean
+
+== tables
+kv | PUBLIC=SELECT
+    key text
+    value text
+    deleted boolean
+    version bigint
+    term bigint
+    updated_at timestamp with time zone
+kv_pending | PUBLIC=SELECT
+    key text
+    value text
+    deleted boolean
+    version bigint
+    term bigint
+    held_at timestamp with time zone
+kv_state | PUBLIC=SELECT
+    id boolean
+    high_water bigint
+    synced bigint
+    reset_version bigint
+log | PUBLIC=SELECT
+    log_index bigint
+    term bigint
+    data text
+    committed boolean
+    applied boolean
+    created_at timestamp with time zone
+log_state | PUBLIC=SELECT
+    id boolean
+    applied_index bigint
