@@ -519,6 +519,19 @@ CREATE FUNCTION pgbully.kv_reset()
     AS 'MODULE_PATHNAME', 'pgbully_kv_reset'
     LANGUAGE C;
 
+-- Change this node's copy only: no leader, no peers, no new version.  The
+-- next write of the same key from the leader replaces it.
+CREATE FUNCTION pgbully.kv_put_local(key text, value text)
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_kv_put_local'
+    LANGUAGE C STRICT;
+
+-- Remove this node's copy only.  True if the key was live here.
+CREATE FUNCTION pgbully.kv_delete_local(key text)
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_kv_delete_local'
+    LANGUAGE C STRICT;
+
 -- Pull from the leader now instead of waiting for the next read.  Returns the
 -- version this node ends up at.
 CREATE FUNCTION pgbully.kv_sync()

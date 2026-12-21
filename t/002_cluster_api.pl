@@ -324,6 +324,33 @@ foreach my $fn (
 }
 
 # ---------------------------------------------------------------------------
+# 6-local. Local writes touch one node only
+# ---------------------------------------------------------------------------
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_put_local('local/x', 'mine')"),
+    't', 'kv_put_local() works on a follower');
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('local/x')"),
+    'mine', 'and the follower reads it back');
+is($n2->safe_psql('postgres', "SELECT coalesce(pgbully.kv_get('local/x'), 'absent')"),
+    'absent', 'but it never reaches the leader');
+
+$n1->safe_psql('postgres', "SELECT pgbully.kv_put_local('local/y', 'mine')");
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('local/y', 'leader')");
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('local/y')"),
+    'leader', 'the next write of the key from the leader replaces a local one');
+
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_delete_local('local/x')"),
+    't', 'kv_delete_local() removes a live key');
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_delete_local('local/x')"),
+    'f', 'and reports false once it is gone');
+is($n2->safe_psql('postgres', "SELECT pgbully.kv_get('local/y')"),
+    'leader', 'local writes on a follower left the leader alone');
+is($n1->safe_psql('postgres',
+        'SELECT pgbully.kv_put_local(NULL, $$v$$) IS NULL AND pgbully.kv_delete_local(NULL) IS NULL'),
+    't', 'both are STRICT');
+is(sqlstate_of($n2, "SET LOCAL ROLE reader; PERFORM pgbully.kv_put_local('x', 'y')"),
+    '42501', 'and neither is granted to PUBLIC');
+
+# ---------------------------------------------------------------------------
 # 6a. What became of each command, and the apply path's health
 # ---------------------------------------------------------------------------
 is($n2->safe_psql('postgres', <<'SQL'),

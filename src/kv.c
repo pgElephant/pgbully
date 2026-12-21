@@ -72,6 +72,8 @@ PG_FUNCTION_INFO_V1(pgbully_kv_get_stats);
 PG_FUNCTION_INFO_V1(pgbully_kv_compact);
 PG_FUNCTION_INFO_V1(pgbully_kv_reset);
 PG_FUNCTION_INFO_V1(pgbully_kv_sync);
+PG_FUNCTION_INFO_V1(pgbully_kv_put_local);
+PG_FUNCTION_INFO_V1(pgbully_kv_delete_local);
 
 /* inbound replication handlers, called by the leader over libpq */
 PG_FUNCTION_INFO_V1(pgbully_rpc_kv_apply);
@@ -777,6 +779,95 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
 
     pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
     PG_RETURN_BOOL(true);
+}
+
+/* -------------------------------------------------------------------------
+ * Local writes -- any node, never replicated
+ * ------------------------------------------------------------------------- */
+
+/*
+ * kv_put_local(key, value) -> boolean
+ *
+ * Change this node's copy of a key without involving the leader or any peer.
+ * The row keeps the version it had (0 for a new key), so it takes no place
+ * in replication: the next write of the same key from the leader replaces
+ * it, and kv_reset() clears it.  Meant for repairing a single node by hand.
+ */
+Datum
+pgbully_kv_put_local(PG_FUNCTION_ARGS)
+{
+    Oid         types[2] = {TEXTOID, TEXTOID};
+    Datum       values[2];
+    char       *key;
+    int         rc;
+
+    require_shmem();
+
+    key = text_to_cstring(PG_GETARG_TEXT_PP(0));
+    if (key[0] == '\0')
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("key must not be empty")));
+
+    values[0] = PG_GETARG_DATUM(0);
+    values[1] = PG_GETARG_DATUM(1);
+
+    SPI_connect();
+    ensure_seeded();
+    rc = SPI_execute_with_args(
+        "INSERT INTO pgbully.kv AS k (key, value, deleted, version, term, updated_at)"
+        " VALUES ($1, $2, false, 0, 0, now())"
+        " ON CONFLICT (key) DO UPDATE"
+        "    SET value = excluded.value,"
+        "        deleted = false,"
+        "        updated_at = excluded.updated_at",
+        2, types, values, NULL, false, 0);
+    SPI_finish();
+
+    if (rc != SPI_OK_INSERT)
+        ereport(ERROR,
+                (errcode(ERRCODE_INTERNAL_ERROR),
+                 errmsg("pgbully: could not store key \"%s\"", key)));
+
+    bump(&PgbCtl->kv_puts);
+    PG_RETURN_BOOL(true);
+}
+
+/*
+ * kv_delete_local(key) -> boolean : true if the key was live on this node
+ *
+ * Remove this node's copy of a key outright -- no tombstone, since nothing
+ * is replicated -- without involving the leader or any peer.
+ */
+Datum
+pgbully_kv_delete_local(PG_FUNCTION_ARGS)
+{
+    Oid         types[1] = {TEXTOID};
+    Datum       values[1];
+    bool        existed = false;
+    int         rc;
+
+    require_shmem();
+
+    values[0] = PG_GETARG_DATUM(0);
+
+    SPI_connect();
+    ensure_seeded();
+    rc = SPI_execute_with_args(
+        "DELETE FROM pgbully.kv WHERE key = $1 RETURNING NOT deleted",
+        1, types, values, NULL, false, 0);
+    if (rc == SPI_OK_DELETE_RETURNING && SPI_processed == 1)
+    {
+        bool        isnull;
+
+        existed = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+                                             SPI_tuptable->tupdesc, 1, &isnull));
+    }
+    SPI_finish();
+
+    if (existed)
+        bump(&PgbCtl->kv_deletes);
+    PG_RETURN_BOOL(existed);
 }
 
 /* -------------------------------------------------------------------------

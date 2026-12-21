@@ -10,6 +10,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pgbully.get_command_status()` lists recent key/value writes and membership
   changes with their outcome, and `pgbully.get_apply_queue_stats()` reports on
   the rows applied from the leader (#9).
+- `pgbully.kv_put_local()` and `pgbully.kv_delete_local()` change one node's
+  copy of the store without replicating (#8).
 
 ### Fixed
 - `pgbully.kv_get()` and `pgbully.kv_list_keys()` no longer return memory

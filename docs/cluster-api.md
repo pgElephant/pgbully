@@ -342,6 +342,20 @@ peer adopts the leader's version rather than keeping its own. Without that, a
 node holding a higher version would decide the leader was behind and push the
 emptied rows straight back.
 
+### `pgbully.kv_put_local(key text, value text) → boolean`
+
+Change this node's copy of a key without involving the leader or any peer —
+for repairing one node by hand. Works on any node. The row keeps the version
+it had (0 for a new key), so it is not replicated: the next write of the same
+key from the leader replaces it, and `pgbully.kv_reset()` clears it. Returns
+`true`.
+
+### `pgbully.kv_delete_local(key text) → boolean`
+
+Remove this node's copy of a key outright, without a tombstone and without
+involving the leader or any peer. Returns `true` if the key was live on this
+node, `false` otherwise.
+
 ### `pgbully.kv_sync() → bigint`
 
 Pull from the leader now instead of waiting for the next read, and return the
@@ -390,7 +404,7 @@ the read-only ones: `pgbully.get_cluster_status`, `get_nodes`,
 superusers: the functions that change cluster state (`pgbully.init`,
 `pgbully.add_node`, `pgbully.remove_node`), the two that change how the node
 behaves or reports (`pgbully.set_debug`, `pgbully.test`), and the key/value
-writers, including `kv_sync`.
+writers, including `kv_sync`, `kv_put_local` and `kv_delete_local`.
 
 A key/value read on a follower that has fallen behind normally pulls the
 missing rows from the leader first. That writes to `pgbully.kv`, so for a
