@@ -110,26 +110,57 @@ pgbully_rpc_ping(PG_FUNCTION_ARGS)
 }
 
 /*
- * rpc_election(from) -> this node's id.
+ * True if this node takes part in elections: enabled, with a node id that is
+ * listed in the membership.  Caller must hold PgbCtl->lock.
+ */
+static bool
+participating(void)
+{
+    int         i;
+
+    if (!pgbully_enabled || PgbCtl->my_node_id <= 0)
+        return false;
+
+    for (i = 0; i < PgbCtl->npeers; i++)
+    {
+        if (PgbCtl->peers[i].in_use &&
+            PgbCtl->peers[i].node_id == PgbCtl->my_node_id)
+            return true;
+    }
+    return false;
+}
+
+/*
+ * rpc_election(from) -> this node's id, or NULL.
  *
- * A lower-id node told us it is starting an election.  By answering at all we
- * tell it to back off; we then start our own election so the highest live
- * node ends up as leader.
+ * A lower-id node told us it is starting an election.  By answering with our
+ * id we tell it to back off; we then start our own election so the highest
+ * live node ends up as leader.
+ *
+ * A node that is not taking part -- pgbully.enabled is off, or it is not a
+ * configured member -- answers NULL instead.  Its worker will never announce
+ * itself, so a lower node that deferred to it would wait for a coordinator
+ * that never comes, and the cluster would have no leader at all.
  */
 Datum
 pgbully_rpc_election(PG_FUNCTION_ARGS)
 {
     int32       from = PG_GETARG_INT32(0);
     int32       id;
+    bool        active;
 
     require_shmem();
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     id = PgbCtl->my_node_id;
+    active = participating();
     mark_peer_seen(from);
-    if (from < id)
+    if (active && from < id)
         PgbCtl->election_requested = true;
     LWLockRelease(PgbCtl->lock);
+
+    if (!active)
+        PG_RETURN_NULL();
 
     wake_worker();
     PG_RETURN_INT32(id);

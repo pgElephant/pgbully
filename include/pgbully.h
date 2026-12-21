@@ -216,6 +216,7 @@ typedef enum PgbRpcResult
 {
     PGB_RPC_OK = 0,
     PGB_RPC_UNREACHABLE,        /* could not connect / call failed */
+    PGB_RPC_DECLINED,           /* reachable, but not taking part */
     PGB_RPC_BADCONFIG
 } PgbRpcResult;
 

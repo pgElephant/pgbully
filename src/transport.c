@@ -216,17 +216,27 @@ pgbully_send_ping(const PgbPeer *peer, int32 *peer_id_out)
     return rc;
 }
 
+/*
+ * Returns PGB_RPC_DECLINED when the peer answers but is not taking part in
+ * elections -- disabled, or not a configured member -- and so will never
+ * announce itself.  A lower node must not wait for it.
+ */
 PgbRpcResult
 pgbully_send_election(const PgbPeer *peer)
 {
     char        from[16];
+    char        buf[16];
     const char *params[1];
+    PgbRpcResult rc;
 
     snprintf(from, sizeof(from), "%d", PgbCtl->my_node_id);
     params[0] = from;
 
-    return call_scalar(peer, "SELECT pgbully.rpc_election($1)",
-                       1, params, NULL, 0);
+    rc = call_scalar(peer, "SELECT pgbully.rpc_election($1)",
+                     1, params, buf, sizeof(buf));
+    if (rc == PGB_RPC_OK && buf[0] == '\0')
+        return PGB_RPC_DECLINED;
+    return rc;
 }
 
 PgbRpcResult

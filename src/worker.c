@@ -232,7 +232,17 @@ pgbully_main_loop(void)
                 case PGB_FOLLOWER:
                 case PGB_WAITING:
                     if (elapsed_hb >= pgbully_election_timeout_ms)
+                    {
+                        /*
+                         * Nothing heard for a whole election timeout: the
+                         * leader we knew is gone, so stop reporting it while
+                         * a new one is chosen.
+                         */
+                        LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+                        PgbCtl->leader_id = PGBULLY_NO_LEADER;
+                        LWLockRelease(PgbCtl->lock);
                         start_election();
+                    }
                     break;
 
                 case PGB_CANDIDATE:
@@ -302,7 +312,8 @@ start_election(void)
         CHECK_FOR_INTERRUPTS();
 
         rc = pgbully_send_election(&peers[i]);
-        update_peer_status(peers[i].node_id, rc == PGB_RPC_OK);
+        update_peer_status(peers[i].node_id,
+                           rc == PGB_RPC_OK || rc == PGB_RPC_DECLINED);
         if (rc == PGB_RPC_OK)
             higher_alive = true;
     }

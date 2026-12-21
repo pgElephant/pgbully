@@ -123,6 +123,33 @@ ok(wait_for_leader($nodes[0], 3, 'reclaim'), 'node 1 follows reclaimed node 3');
 ok(wait_for_leader($nodes[1], 3, 'reclaim'), 'node 2 follows reclaimed node 3');
 
 # ---------------------------------------------------------------------------
+# 3b. A higher node that stops taking part does not block the election
+# ---------------------------------------------------------------------------
+# Node 3 stays up and reachable but is disabled.  It must decline elections,
+# so node 2 takes over instead of deferring to it forever.
+$nodes[2]->append_conf('postgresql.conf', "pgbully.enabled = off\n");
+$nodes[2]->reload;
+
+ok(wait_for_leader($nodes[1], 2, 'disabled top node'),
+    'node 2 leads while node 3 is disabled');
+ok(wait_for_leader($nodes[0], 2, 'disabled top node'),
+    'node 1 follows node 2');
+is($nodes[2]->safe_psql('postgres', 'SELECT pgbully.leader() IS NULL'),
+    't', 'the disabled node claims no leader');
+
+$nodes[2]->append_conf('postgresql.conf', "pgbully.enabled = on\n");
+$nodes[2]->reload;
+ok(wait_for_leader($nodes[0], 3, 're-enabled'), 'node 3 leads again once enabled');
+
+# A leader that dies is not reported for longer than an election timeout.
+$nodes[2]->stop('immediate');
+ok(wait_for_leader($nodes[1], 2, 'after stop'), 'node 2 takes over again');
+isnt($nodes[0]->safe_psql('postgres', 'SELECT coalesce(pgbully.leader(), 0)'),
+    '3', 'node 1 no longer reports the dead node 3');
+$nodes[2]->start;
+ok(wait_for_leader($nodes[0], 3, 'restart'), 'node 3 reclaims leadership');
+
+# ---------------------------------------------------------------------------
 # 4. Exactly one leader across the cluster
 # ---------------------------------------------------------------------------
 my $leaders = 0;
