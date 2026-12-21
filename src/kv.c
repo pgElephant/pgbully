@@ -937,6 +937,15 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
 
     require_shmem();
 
+    /*
+     * Only the value may be NULL -- a tombstone carries none -- so the
+     * function cannot be declared STRICT and has to check the rest itself.
+     */
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(2) || PG_ARGISNULL(3) || PG_ARGISNULL(4))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("key, deleted, version and term must not be null")));
+
     key = text_to_cstring(PG_GETARG_TEXT_PP(0));
     if (!PG_ARGISNULL(1))
         value = text_to_cstring(PG_GETARG_TEXT_PP(1));

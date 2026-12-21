@@ -17,12 +17,12 @@ CREATE FUNCTION pgbully.rpc_ping()
 CREATE FUNCTION pgbully.rpc_election(from_id integer)
     RETURNS integer
     AS 'MODULE_PATHNAME', 'pgbully_rpc_election'
-    LANGUAGE C;
+    LANGUAGE C STRICT;
 
 CREATE FUNCTION pgbully.rpc_coordinator(leader_id integer, term bigint)
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_rpc_coordinator'
-    LANGUAGE C;
+    LANGUAGE C STRICT;
 
 CREATE FUNCTION pgbully.rpc_heartbeat(leader_id integer, term bigint,
                                       kv_version bigint DEFAULT 0)
@@ -43,7 +43,7 @@ CREATE FUNCTION pgbully.rpc_kv_since(from_version bigint,
     OUT version  bigint)
     RETURNS SETOF record
     AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_since'
-    LANGUAGE C;
+    LANGUAGE C STRICT;
 
 -- ---------------------------------------------------------------------------
 -- Public monitoring / control surface.
@@ -167,13 +167,13 @@ CREATE FUNCTION pgbully.init()
 CREATE FUNCTION pgbully.add_node(node_id integer, address text, port integer)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_add_node'
-    LANGUAGE C;
+    LANGUAGE C STRICT;
 
 -- Remove a node from the cluster (runtime only; see pgbully.add_node).
 CREATE FUNCTION pgbully.remove_node(node_id integer)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_remove_node'
-    LANGUAGE C;
+    LANGUAGE C STRICT;
 
 -- Cluster status, one row.
 CREATE FUNCTION pgbully.get_cluster_status()
@@ -235,7 +235,7 @@ CREATE FUNCTION pgbully.test()
 CREATE FUNCTION pgbully.set_debug(enabled boolean)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_set_debug'
-    LANGUAGE C;
+    LANGUAGE C STRICT;
 
 -- Current leader id; 0 when none is known, as the interface specifies.
 -- The native pgbully.leader() returns NULL in that case instead.
@@ -453,7 +453,7 @@ CREATE FUNCTION pgbully.kv_put(key text, value text)
 CREATE FUNCTION pgbully.kv_get(key text)
     RETURNS text
     AS 'MODULE_PATHNAME', 'pgbully_kv_get'
-    LANGUAGE C;
+    LANGUAGE C STRICT;
 
 -- Delete a key.  Leader only.  Returns false if it was not there.
 CREATE FUNCTION pgbully.kv_delete(key text)
@@ -464,7 +464,7 @@ CREATE FUNCTION pgbully.kv_delete(key text)
 CREATE FUNCTION pgbully.kv_exists(key text)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_kv_exists'
-    LANGUAGE C;
+    LANGUAGE C STRICT;
 
 -- The live keys, as a JSON array.
 CREATE FUNCTION pgbully.kv_list_keys()

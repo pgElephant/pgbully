@@ -361,6 +361,15 @@ GRANT EXECUTE ON FUNCTION pgbully.remove_node(integer)             TO ctrl;
 
 ---
 
+## NULL arguments
+
+Every function above that takes arguments, except `pgbully.kv_put()` and
+`pgbully.kv_delete()`, is declared `STRICT`: pass `NULL` for any argument and
+it returns `NULL` without doing anything. `pgbully.kv_put(key, NULL)` stores
+a `NULL` value, and `pgbully.kv_delete(NULL)` returns `false`.
+
+---
+
 ## Differences from the native API, at a glance
 
 | | Native | Cluster-manager API |

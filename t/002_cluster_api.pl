@@ -169,6 +169,25 @@ isnt(sqlstate_of($n1, 'PERFORM pgbully.remove_node(1)'), 'no-error',
     'a node cannot remove itself');
 
 # ---------------------------------------------------------------------------
+# 5b. A NULL argument returns NULL instead of reaching the C code
+# ---------------------------------------------------------------------------
+foreach my $call (
+    'pgbully.add_node(9, NULL, 5432)', 'pgbully.add_node(NULL, $$h$$, 5432)',
+    'pgbully.add_node(9, $$h$$, NULL)', 'pgbully.remove_node(NULL)',
+    'pgbully.set_debug(NULL)', 'pgbully.kv_get(NULL)',
+    'pgbully.kv_exists(NULL)')
+{
+    is($n1->safe_psql('postgres', "SELECT $call IS NULL"),
+        't', "$call returns NULL");
+}
+is($n1->safe_psql('postgres', 'SELECT count(*) FROM pgbully.get_nodes()'),
+    '2', 'and none of them changed the membership');
+
+is(sqlstate_of($n1,
+        'PERFORM pgbully.rpc_kv_apply(NULL, NULL, false, 1, 1)'),
+    '22004', 'rpc_kv_apply() refuses a NULL key');
+
+# ---------------------------------------------------------------------------
 # 6. The key/value store
 # ---------------------------------------------------------------------------
 

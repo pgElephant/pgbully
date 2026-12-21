@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- `pgbully.kv_get()` and `pgbully.kv_list_keys()` no longer return memory
+  freed by `SPI_finish()`; on an assert-enabled server they returned an empty
+  string (#19).
+- `pgbully.add_node()`, `remove_node()`, `set_debug()`, `kv_get()` and
+  `kv_exists()` are `STRICT`. `add_node()` with a `NULL` address crashed the
+  backend (#11).
+
 ## [1.0.0] - 2026-06-03
 
 Initial release.
