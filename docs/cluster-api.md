@@ -27,7 +27,8 @@ Loads the membership into shared memory and wakes the election worker: the
 list saved in `pgbully.members` if the membership has ever been changed at
 runtime, otherwise `pgbully.nodes`.
 Returns `false` with a warning — rather than raising — if the extension is not
-in `shared_preload_libraries` or `pgbully.node_id` is unset.
+in `shared_preload_libraries` or neither `pgbully.node_id` nor `pgbully.name`
+identifies the node.
 
 Calling it is optional: the worker loads the membership itself at startup and
 on every `SIGHUP`.
@@ -53,7 +54,9 @@ on the leader and on the members that received it, and the rest pick it up
 from the leader's heartbeats when they are reachable again.
 
 If the new member outranks the leader, an election follows so it can take
-over.
+over. A new node started with `pgbully.initial_cluster_state = 'existing'`
+waits passively for exactly this call; see
+[configuration.md](configuration.md#pgbullyinitial_cluster_state).
 
 Membership is persistent and leader-owned:
 

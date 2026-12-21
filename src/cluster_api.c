@@ -258,10 +258,11 @@ pgbully_compat_init(PG_FUNCTION_ARGS)
         PG_RETURN_BOOL(false);
     }
 
-    if (pgbully_node_id <= 0)
+    if (pgbully_resolve_node_id() <= 0)
     {
         ereport(WARNING,
-                (errmsg("pgbully: pgbully.node_id is not set")));
+                (errmsg("pgbully: neither pgbully.node_id nor pgbully.name "
+                        "identifies this node")));
         PG_RETURN_BOOL(false);
     }
 

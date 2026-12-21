@@ -215,6 +215,13 @@ typedef struct PgbShared
     int64           member_version;
     bool            members_changed;
 
+    /*
+     * pgbully.initial_cluster_state = 'existing' on a node with no saved
+     * membership: it is joining a running cluster.  It takes no part in
+     * elections until the leader's add_node() hands it a list naming it.
+     */
+    bool            joining;
+
     /* counters (monitoring only) */
     int64           elections_started;
     int64           elections_won;
@@ -247,6 +254,39 @@ extern int      pgbully_connect_timeout_ms;
 extern bool     pgbully_enabled;
 extern int      pgbully_kv_write_timeout_ms;
 
+/* Named-member configuration (see config.c). */
+typedef enum PgbClusterState
+{
+    PGB_CLUSTER_NEW = 0,
+    PGB_CLUSTER_EXISTING
+} PgbClusterState;
+
+typedef enum PgbLogLevel
+{
+    PGB_LOG_DEBUG = 0,
+    PGB_LOG_INFO,
+    PGB_LOG_WARNING,
+    PGB_LOG_ERROR
+} PgbLogLevel;
+
+extern char    *pgbully_name;
+extern char    *pgbully_initial_cluster;
+extern int      pgbully_initial_cluster_state;
+extern char    *pgbully_data_dir;
+extern int      pgbully_log_level;
+
+/*
+ * Report a routine message (elevel LOG) or a warning only if
+ * pgbully.log_level lets it through.  rest is the parenthesized errmsg()...
+ * list ereport() takes.
+ */
+#define pgb_log(elevel, rest) \
+    do { \
+        if (((elevel) >= WARNING && pgbully_log_level <= PGB_LOG_WARNING) || \
+            ((elevel) < WARNING && pgbully_log_level <= PGB_LOG_INFO)) \
+            ereport((elevel), rest); \
+    } while (0)
+
 /* ---- global shared state pointer (defined in shmem.c) ---- */
 extern PgbShared *PgbCtl;
 
@@ -256,6 +296,7 @@ extern void pgbully_shmem_request(void);
 extern void pgbully_shmem_startup(void);
 extern bool pgbully_attach_shmem(void);     /* attach from a normal backend */
 extern void pgbully_set_term(int64 term);   /* caller holds PgbCtl->lock */
+extern void pgbully_data_path(char *buf, const char *file); /* MAXPGPATH */
 
 /*
  * Key/value versions issued to transactions that are still open, one slot
@@ -271,6 +312,10 @@ extern void pgbully_define_gucs(void);
 extern int  pgbully_parse_nodes(const char *raw, PgbPeer *out, int max,
                                 char **errmsg);
 extern void pgbully_load_peers(void);       /* (re)load peers into shmem */
+extern int  pgbully_parse_initial_cluster(const char *raw, PgbPeer *out,
+                                          char (*names)[NAMEDATALEN],
+                                          int max, char **errmsg);
+extern int32 pgbully_resolve_node_id(void);
 
 /* ---- transport.c ---- */
 typedef enum PgbRpcResult

@@ -40,6 +40,9 @@ static TimestampTz last_hb_sent = 0;
 /* whether we have already warned that this node is misconfigured */
 static bool member_warned = false;
 
+/* whether we have already logged that this node is waiting to join */
+static bool join_logged = false;
+
 static void pgbully_main_loop(void);
 static void start_election(void);
 static void become_leader(void);
@@ -102,8 +105,8 @@ pgbully_worker_main(Datum main_arg)
 
     pgbully_load_peers();
 
-    ereport(LOG, (errmsg("pgbully: election worker started for node %d",
-                         pgbully_node_id)));
+    pgb_log(LOG, (errmsg("pgbully: election worker started for node %d",
+                         PgbCtl->my_node_id)));
 
     pgbully_main_loop();
 
@@ -191,11 +194,33 @@ pgbully_main_loop(void)
             goto wait;
         }
 
+        /*
+         * Joining a running cluster (pgbully.initial_cluster_state =
+         * 'existing'): stay out of elections until the leader's add_node()
+         * hands us a list that names us.
+         */
+        if (PgbCtl->joining)
+        {
+            if (!join_logged)
+            {
+                pgb_log(LOG,
+                        (errmsg("pgbully: node %d is joining an existing "
+                                "cluster; waiting for the leader to add it",
+                                PgbCtl->my_node_id)));
+                join_logged = true;
+            }
+            LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+            PgbCtl->election_requested = false;
+            PgbCtl->state = PGB_FOLLOWER;
+            LWLockRelease(PgbCtl->lock);
+            goto wait;
+        }
+
         if (PgbCtl->my_node_id <= 0 || !node_is_member(NULL))
         {
             if (!member_warned)
             {
-                ereport(WARNING,
+                pgb_log(WARNING,
                         (errmsg("pgbully: node %d is not listed in pgbully.nodes; "
                                 "worker is idle", PgbCtl->my_node_id)));
                 member_warned = true;
@@ -209,7 +234,7 @@ pgbully_main_loop(void)
         elapsed_hb = pgb_ts_diff_ms(PgbCtl->last_heartbeat, now);
         term = PgbCtl->term;
         leader_id = PgbCtl->leader_id;
-        debug = PgbCtl->debug;
+        debug = PgbCtl->debug || pgbully_log_level == PGB_LOG_DEBUG;
         if (PgbCtl->election_requested)
         {
             PgbCtl->election_requested = false;
@@ -218,7 +243,7 @@ pgbully_main_loop(void)
         LWLockRelease(PgbCtl->lock);
 
         if (debug)
-            ereport(LOG,
+            pgb_log(LOG,
                     (errmsg("pgbully: state=%s term=" INT64_FORMAT " leader=%d "
                             "heartbeat_age=" INT64_FORMAT "ms election=%s",
                             pgbully_state_name(state), term, leader_id,
@@ -312,7 +337,7 @@ start_election(void)
     memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);
     LWLockRelease(PgbCtl->lock);
 
-    ereport(LOG, (errmsg("pgbully: node %d starting election", my_id)));
+    pgb_log(LOG, (errmsg("pgbully: node %d starting election", my_id)));
 
     for (i = 0; i < npeers; i++)
     {
@@ -346,7 +371,7 @@ start_election(void)
         PgbCtl->last_heartbeat = GetCurrentTimestamp();
         LWLockRelease(PgbCtl->lock);
 
-        ereport(LOG,
+        pgb_log(LOG,
                 (errmsg("pgbully: node %d deferring to a higher-id peer", my_id)));
     }
 }
@@ -378,7 +403,7 @@ become_leader(void)
 
     last_hb_sent = GetCurrentTimestamp();
 
-    ereport(LOG,
+    pgb_log(LOG,
             (errmsg("pgbully: node %d won election, becoming leader (term " INT64_FORMAT ")",
                     my_id, term)));
 
@@ -479,7 +504,7 @@ send_heartbeats(void)
         }
         LWLockRelease(PgbCtl->lock);
 
-        ereport(LOG,
+        pgb_log(LOG,
                 (errmsg("pgbully: node %d stepping down; observed higher term "
                         INT64_FORMAT, my_id, observed_term)));
     }

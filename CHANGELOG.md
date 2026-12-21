@@ -25,6 +25,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   was down picks the list up from the leader's heartbeats, and every node
   keeps it in `pgbully.members` in the data directory, so `pgbully.nodes`
   only seeds the initial list (#15).
+- Named-member configuration: `pgbully.name` and `pgbully.initial_cluster`
+  (`[id:]name=conninfo, ...`, ids by list order unless given),
+  `pgbully.initial_cluster_state`, with which a new node joins a running
+  cluster by waiting for the leader to add it instead of electing itself,
+  `pgbully.data_dir` for pgBully's own files, and `pgbully.log_level`.
+  `pgbully.node_id` and `pgbully.nodes` keep working.  The 5 s election
+  timeout and 1 s heartbeat defaults stay; the configuration docs explain
+  why (#16).
 - The `endpoint_hashkv`, `snapshot_status` and `watch_status` views, which
   complete the etcd-style set (#6).
 - `pgbully.get_command_status()` lists recent key/value writes and membership

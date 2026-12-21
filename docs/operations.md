@@ -136,6 +136,33 @@ node that holds a saved list — it only seeds the list a node starts with — s
 keep it roughly current for new nodes, but make changes through the
 functions.
 
+To bring a new node into a running cluster:
+
+1. On the new node, configure the cluster as it stands plus the node itself,
+   and set `pgbully.initial_cluster_state = 'existing'`:
+
+   ```ini
+   pgbully.name                  = 'db4'
+   pgbully.initial_cluster       = '1:db1=host=db1 dbname=postgres,
+                                    2:db2=host=db2 dbname=postgres,
+                                    3:db3=host=db3 dbname=postgres,
+                                    4:db4=host=db4 dbname=postgres'
+   pgbully.initial_cluster_state = 'existing'
+   ```
+
+   Explicit ids keep the new node's id independent of list order. Start it
+   with an empty key/value store and run `CREATE EXTENSION pgbully`. It stays
+   passive — it does not elect itself, even with the highest id — and logs
+   that it is waiting to be added.
+2. On the leader: `SELECT pgbully.add_node(4, 'db4', 5432);`. The new node
+   receives the membership, takes part from then on, and catches the
+   key/value store up from the cluster. If it outranks the leader, it takes
+   over.
+
+Without `'existing'` a new node with the highest id would elect itself in
+the cluster its configuration describes; the members ignore it until it is
+added, but it would report itself as leader in the meantime.
+
 Remove a node while it is reachable, so it is told it is out and goes idle.
 A node removed while it was down is ignored by the members when it returns,
 but still believes in its old list; disable it (`pgbully.enabled = off`) or

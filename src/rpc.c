@@ -110,15 +110,16 @@ pgbully_rpc_ping(PG_FUNCTION_ARGS)
 }
 
 /*
- * True if this node takes part in elections: enabled, with a node id that is
- * listed in the membership.  Caller must hold PgbCtl->lock.
+ * True if this node takes part in elections: enabled, not still joining an
+ * existing cluster, with a node id that is listed in the membership.  Caller
+ * must hold PgbCtl->lock.
  */
 static bool
 participating(void)
 {
     int         i;
 
-    if (!pgbully_enabled || PgbCtl->my_node_id <= 0)
+    if (!pgbully_enabled || PgbCtl->my_node_id <= 0 || PgbCtl->joining)
         return false;
 
     for (i = 0; i < PgbCtl->npeers; i++)

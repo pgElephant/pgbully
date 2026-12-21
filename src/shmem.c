@@ -7,8 +7,10 @@
  */
 #include "postgres.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include "common/file_perm.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
@@ -35,20 +37,59 @@ PgbShared *PgbCtl = NULL;
 #define PGBULLY_TERM_FILE       "pgbully.term"
 #define PGBULLY_TERM_TMP        "pgbully.term.tmp"
 
+/*
+ * Build the path of one of pgBully's own files: in pgbully.data_dir if it is
+ * set (a relative path is taken from the PostgreSQL data directory, which is
+ * every process's working directory), else in the data directory itself.
+ * buf must hold MAXPGPATH bytes.
+ */
+void
+pgbully_data_path(char *buf, const char *file)
+{
+    if (pgbully_data_dir == NULL || pgbully_data_dir[0] == '\0')
+        strlcpy(buf, file, MAXPGPATH);
+    else
+        snprintf(buf, MAXPGPATH, "%s/%s", pgbully_data_dir, file);
+}
+
+/* Create pgbully.data_dir if it is set and missing.  Postmaster only. */
+static void
+ensure_data_dir(void)
+{
+    struct stat st;
+
+    if (pgbully_data_dir == NULL || pgbully_data_dir[0] == '\0')
+        return;
+    if (stat(pgbully_data_dir, &st) == 0)
+    {
+        if (!S_ISDIR(st.st_mode))
+            ereport(WARNING,
+                    (errmsg("pgbully: pgbully.data_dir \"%s\" is not a directory",
+                            pgbully_data_dir)));
+        return;
+    }
+    if (MakePGDirectory(pgbully_data_dir) != 0 && errno != EEXIST)
+        ereport(WARNING,
+                (errcode_for_file_access(),
+                 errmsg("pgbully: could not create directory \"%s\": %m",
+                        pgbully_data_dir)));
+}
+
 static int64
 load_term(void)
 {
     FILE       *f;
     long long   v = 0;
+    char        path[MAXPGPATH];
 
-    f = AllocateFile(PGBULLY_TERM_FILE, "r");
+    pgbully_data_path(path, PGBULLY_TERM_FILE);
+    f = AllocateFile(path, "r");
     if (f == NULL)
         return 0;               /* first start, or never elected */
     if (fscanf(f, "%lld", &v) != 1 || v < 0)
     {
         ereport(LOG,
-                (errmsg("pgbully: ignoring malformed file \"%s\"",
-                        PGBULLY_TERM_FILE)));
+                (errmsg("pgbully: ignoring malformed file \"%s\"", path)));
         v = 0;
     }
     FreeFile(f);
@@ -67,16 +108,19 @@ pgbully_set_term(int64 term)
 {
     FILE       *f;
     bool        ok;
+    char        tmp[MAXPGPATH];
+    char        path[MAXPGPATH];
 
     PgbCtl->term = term;
 
-    f = fopen(PGBULLY_TERM_TMP, "w");
+    pgbully_data_path(tmp, PGBULLY_TERM_TMP);
+    pgbully_data_path(path, PGBULLY_TERM_FILE);
+    f = fopen(tmp, "w");
     if (f == NULL)
     {
         ereport(LOG,
                 (errcode_for_file_access(),
-                 errmsg("pgbully: could not write file \"%s\": %m",
-                        PGBULLY_TERM_TMP)));
+                 errmsg("pgbully: could not write file \"%s\": %m", tmp)));
         return;
     }
     ok = fprintf(f, INT64_FORMAT "\n", term) > 0 &&
@@ -88,12 +132,11 @@ pgbully_set_term(int64 term)
     {
         ereport(LOG,
                 (errcode_for_file_access(),
-                 errmsg("pgbully: could not write file \"%s\": %m",
-                        PGBULLY_TERM_TMP)));
-        unlink(PGBULLY_TERM_TMP);
+                 errmsg("pgbully: could not write file \"%s\": %m", tmp)));
+        unlink(tmp);
         return;
     }
-    (void) durable_rename(PGBULLY_TERM_TMP, PGBULLY_TERM_FILE, LOG);
+    (void) durable_rename(tmp, path, LOG);
 }
 
 /*
@@ -198,6 +241,7 @@ pgbully_shmem_startup(void)
         PgbCtl->magic = PGBULLY_SHMEM_MAGIC;
         PgbCtl->lock = &(GetNamedLWLockTranche(PGBULLY_LWLOCK_TRANCHE))->lock;
         PgbCtl->state = PGB_FOLLOWER;
+        ensure_data_dir();
         PgbCtl->term = load_term();
         PgbCtl->leader_id = PGBULLY_NO_LEADER;
         PgbCtl->last_heartbeat = 0;

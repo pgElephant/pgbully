@@ -27,9 +27,10 @@
  *              exactly as the key/value store does.
  *
  *   restart    every installed list is written to pgbully.members in the
- *              data directory with a durable rename, and read back when the
- *              worker starts.  From then on pgbully.nodes is ignored: it only
- *              seeds the list a node starts with.
+ *              data directory (or pgbully.data_dir) with a durable rename,
+ *              and read back when the worker starts.  From then on
+ *              pgbully.nodes is ignored: it only seeds the list a node
+ *              starts with.
  *
  * Stale members
  * -------------
@@ -142,8 +143,10 @@ pgbully_membership_load(PgbPeer *out, int *n_out, int64 *term_out,
     long long   version = -1;
     int         n = 0;
     bool        ok = true;
+    char        path[MAXPGPATH];
 
-    f = AllocateFile(PGBULLY_MEMBERS_FILE, "r");
+    pgbully_data_path(path, PGBULLY_MEMBERS_FILE);
+    f = AllocateFile(path, "r");
     if (f == NULL)
         return false;
 
@@ -184,9 +187,8 @@ pgbully_membership_load(PgbPeer *out, int *n_out, int64 *term_out,
 
     if (!ok || term < 0 || version < 0 || n == 0)
     {
-        ereport(WARNING,
-                (errmsg("pgbully: ignoring malformed file \"%s\"",
-                        PGBULLY_MEMBERS_FILE),
+        pgb_log(WARNING,
+                (errmsg("pgbully: ignoring malformed file \"%s\"", path),
                  errhint("Remove it to start again from pgbully.nodes.")));
         return false;
     }
@@ -208,14 +210,17 @@ save_members(void)
     FILE       *f;
     bool        ok;
     int         i;
+    char        tmp[MAXPGPATH];
+    char        path[MAXPGPATH];
 
-    f = fopen(PGBULLY_MEMBERS_TMP, "w");
+    pgbully_data_path(tmp, PGBULLY_MEMBERS_TMP);
+    pgbully_data_path(path, PGBULLY_MEMBERS_FILE);
+    f = fopen(tmp, "w");
     if (f == NULL)
     {
         ereport(LOG,
                 (errcode_for_file_access(),
-                 errmsg("pgbully: could not write file \"%s\": %m",
-                        PGBULLY_MEMBERS_TMP)));
+                 errmsg("pgbully: could not write file \"%s\": %m", tmp)));
         return false;
     }
 
@@ -236,12 +241,11 @@ save_members(void)
     {
         ereport(LOG,
                 (errcode_for_file_access(),
-                 errmsg("pgbully: could not write file \"%s\": %m",
-                        PGBULLY_MEMBERS_TMP)));
-        unlink(PGBULLY_MEMBERS_TMP);
+                 errmsg("pgbully: could not write file \"%s\": %m", tmp)));
+        unlink(tmp);
         return false;
     }
-    return durable_rename(PGBULLY_MEMBERS_TMP, PGBULLY_MEMBERS_FILE, LOG) == 0;
+    return durable_rename(tmp, path, LOG) == 0;
 }
 
 /*
@@ -286,6 +290,13 @@ pgbully_membership_install(int64 term, int64 version,
     PgbCtl->member_term = term;
     PgbCtl->member_version = version;
     PgbCtl->members_changed = true;
+
+    /* A joining node is in once the leader's list names it. */
+    if (PgbCtl->joining && pgbully_is_member(PgbCtl->my_node_id))
+    {
+        PgbCtl->joining = false;
+        PgbCtl->last_heartbeat = GetCurrentTimestamp();
+    }
 
     if (PgbCtl->leader_id != PGBULLY_NO_LEADER &&
         PgbCtl->leader_id != PgbCtl->my_node_id &&
@@ -397,7 +408,7 @@ pull_from(const PgbPeer *peer)
     pfree(list);
 
     if (installed)
-        ereport(LOG,
+        pgb_log(LOG,
                 (errmsg("pgbully: picked up membership version " INT64_FORMAT
                         " (term " INT64_FORMAT ") from node %d",
                         version, term, peer->node_id)));
@@ -466,7 +477,7 @@ pgbully_membership_on_heartbeat(int32 leader_id, int64 l_term, int64 l_version)
             if (pgbully_send_membership(&peers[i], term, our_term, our_version,
                                         peers, n, &accepted) == PGB_RPC_OK &&
                 accepted)
-                ereport(LOG,
+                pgb_log(LOG,
                         (errmsg("pgbully: leader %d was behind; sent it "
                                 "membership version " INT64_FORMAT,
                                 leader_id, our_version)));
@@ -570,7 +581,7 @@ pgbully_rpc_membership_apply(PG_FUNCTION_ARGS)
     LWLockRelease(PgbCtl->lock);
 
     if (installed)
-        ereport(LOG,
+        pgb_log(LOG,
                 (errmsg("pgbully: installed membership version " INT64_FORMAT
                         " (term " INT64_FORMAT ") with %d node(s)",
                         version, term, nids)));
