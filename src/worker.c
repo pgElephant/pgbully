@@ -396,6 +396,7 @@ send_heartbeats(void)
     int32       my_id;
     int64       term;
     int64       kv_version;
+    int64       log_index;
     bool        step_down = false;
     int64       observed_term = 0;
     int         sent = 0;
@@ -409,6 +410,7 @@ send_heartbeats(void)
      * applied version and pulls what it missed if it has fallen behind.
      */
     kv_version = PgbCtl->kv_version;
+    log_index = PgbCtl->log_index;
     npeers = PgbCtl->npeers;
     memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);
     LWLockRelease(PgbCtl->lock);
@@ -424,7 +426,7 @@ send_heartbeats(void)
         CHECK_FOR_INTERRUPTS();
 
         rc = pgbully_send_heartbeat(&peers[i], my_id, term, kv_version,
-                                    &peer_term);
+                                    log_index, &peer_term);
         update_peer_status(peers[i].node_id, rc == PGB_RPC_OK);
 
         if (rc == PGB_RPC_OK)

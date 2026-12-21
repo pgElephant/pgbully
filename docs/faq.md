@@ -68,10 +68,12 @@ anything you cannot lose. See
 
 ### Does it replicate a log?
 
-No. `log_append()`, `log_commit()` and the rest of that interface are not
-implemented and not declared. A replicated log is only worth the name if a
-quorum agrees on its order, and the Bully algorithm settles which node leads,
-not what a majority has durably accepted.
+Yes, with a caveat. `replicate_entry()`, `log_append()` and the rest keep an
+ordered, leader-owned log that is committed once a majority holds an entry.
+But the Bully algorithm settles which node leads by id, not by who holds the
+most entries, so a partition can elect two leaders and the losing side's
+entries are replaced when it heals. See
+[the replicated log](cluster-api.md#the-replicated-log).
 
 ### Does pgBully move data, promote replicas, or fence writes?
 

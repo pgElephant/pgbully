@@ -7,6 +7,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- A replicated log: `replicate_entry()`, `log_append()`, `log_commit()`,
+  `log_apply()`, `log_get_entry()`, `log_get_stats()`,
+  `log_get_replication_status()`, `log_sync_with_leader()`,
+  `get_applied_index()` and `record_applied_index()` (#7).
 - The `endpoint_hashkv`, `snapshot_status` and `watch_status` views, which
   complete the etcd-style set (#6).
 - `pgbully.get_command_status()` lists recent key/value writes and membership

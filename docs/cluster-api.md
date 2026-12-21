@@ -250,7 +250,7 @@ round trip.
 
 ### What it guarantees, and what it does not
 
-pgBully elects a leader. It has no quorum and no replicated log, so the store
+pgBully elects a leader. It has no quorum, so the store
 cannot offer what a Raft-backed one does. It offers this instead:
 
 | | |
@@ -394,18 +394,85 @@ replicated and does not move the version counter.
 
 ---
 
-## What is not here
+## The replicated log
 
-The interface also covers log replication: `log_append()`, `log_commit()`,
-`log_apply()`, `log_get_stats()`, `replicate_entry()` and applied-index
-tracking. pgBully does not implement them, and does not declare them either.
-Calling one is a plain `undefined_function` (SQLSTATE `42883`).
+An ordered log of text entries, owned by the leader and copied to every
+member, for cluster-scoped events that need an agreed order.
 
-There is nothing to put behind them. A replicated log is only worth the name
-if a quorum agrees on its order, and the Bully algorithm establishes which
-node leads, not what a majority has durably accepted. The key/value store
-above is what can honestly be built on leader election alone; an application
-that needs a real log needs a consensus backend.
+| | |
+|---|---|
+| **Appends** | Accepted **only on the leader**, like key/value writes. Entries are numbered densely from 1 and carry the term they were written in. |
+| **Not transactional** | The leader stores each entry in a transaction of its own before it sends it anywhere, so an append takes effect at once and stays even if the calling transaction rolls back, exactly like `nextval()`. That is what keeps the numbering dense and every member's copy identical to the leader's. |
+| **Replication** | The appending backend pushes the entry to every reachable member. A member refuses an entry from a sender whose term is older than its own, so a deposed leader cannot write through it; where it already holds a different entry at the same index it keeps the one with the higher term. |
+| **Commit** | An entry is committed once a majority of the configured members, the leader included, holds it. The leader then tells the members that took it. |
+| **Catch-up** | The leader advertises its last index on every heartbeat. A follower that is behind pulls what it is missing before answering a read, or at once with `log_sync_with_leader()`. A push that was lost is pulled even after later pushes arrived. |
+| **New leaders** | Bully elects the highest reachable id, not the member with the longest log, so before its first append in a term a new leader pulls every entry it lacks from the members it can reach. |
+| **Applied index** | How far the application has consumed the log. It is this node's own bookkeeping, kept in `pgbully.log_state`, survives restarts, and is part of the caller's transaction. |
+
+> **What "committed" means here.** A committed entry is held by a majority.
+> But leadership is decided by id, not by who holds the most entries, so a
+> network partition can elect a leader on each side, and an entry that only
+> the losing side committed is replaced when the partition heals. Treat the
+> log as an ordered event stream that survives the loss of a minority of
+> members, not as a consensus log.
+
+### `pgbully.replicate_entry(entry_data text) → boolean`
+
+Append an entry in the current term. Leader only. Returns `true` once a
+majority holds it and it is committed, or `NULL` if a majority did not
+confirm it: the entry is stored and may still be committed later.
+
+### `pgbully.log_append(term bigint, data text) → boolean`
+
+Append an entry recorded under an explicit term. Leader only. The term may be
+older than the current one, but not newer, and not older than the last
+entry's. Returns `false`, counted in `errors`, if the term is refused, and
+`true` once the entry is stored and sent.
+
+### `pgbully.log_commit(index bigint) → boolean`
+
+Mark every entry up to `index` committed on this node. `false`, counted as an
+error, if this node holds no entry at `index`.
+
+### `pgbully.log_apply(index bigint) → boolean`
+
+Record that the application has applied every committed entry up to `index`.
+`false`, counted as an error, if the entry is absent or not committed: an
+uncommitted entry may still be replaced.
+
+### `pgbully.log_get_entry(index bigint) → text`
+
+The entry at `index`, or `NULL`. Works on any node, and catches up from the
+leader first if this node has fallen behind.
+
+### `pgbully.log_get_stats()` and `pgbully.log_get_replication_status()`
+
+One row, the same from both:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `log_size` | `bigint` | entries held on this node |
+| `last_index` | `bigint` | highest index held |
+| `commit_index` | `bigint` | highest index held and committed |
+| `last_applied` | `bigint` | the recorded applied index |
+| `replicated` | `bigint` | entries this node, as leader, got a majority to hold |
+| `committed` | `bigint` | entries held and committed |
+| `applied` | `bigint` | entries held and applied |
+| `errors` | `bigint` | refused appends, commits and applies |
+
+### `pgbully.log_sync_with_leader() → boolean`
+
+Pull from the leader now. `true` if this node then holds every entry the
+leader has advertised, or is the leader; `false` if no leader is reachable.
+
+### `pgbully.get_applied_index() → bigint` and `pgbully.record_applied_index(index bigint) → void`
+
+Read the persisted applied index (0 until something is recorded), or set it
+outright, marking the committed entries up to it applied.
+
+The entries are in `pgbully.log`, which every role may read. Appends, commit
+and apply are superuser-only by default; the reads and the stats are granted
+to `PUBLIC`.
 
 ---
 

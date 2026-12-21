@@ -214,7 +214,8 @@ my $public_fns = join(',', sort qw(
     get_cluster_status get_nodes get_nodes_from_raft get_nodes_json
     get_worker_state get_version get_leader get_term get_queue_status
     get_command_status get_apply_queue_stats
-    kv_get kv_exists kv_list_keys kv_get_stats));
+    kv_get kv_exists kv_list_keys kv_get_stats
+    log_get_entry log_get_stats log_get_replication_status get_applied_index));
 
 is($n1->safe_psql('postgres', <<'SQL'),
 SELECT string_agg(p.proname, ',' ORDER BY p.proname)
@@ -316,16 +317,16 @@ ok(wait_for($n2, 'SELECT pgbully.kv_list_keys()', '[]', 'kv_reset leader'),
 ok(wait_for($n1, 'SELECT pgbully.kv_list_keys()', '[]', 'kv_reset follower'),
     'and the follower');
 
-# The log half of the interface is absent, not stubbed.
-foreach my $fn (
-    'pgbully.log_append(bigint, text)', 'pgbully.log_commit(bigint)',
-    'pgbully.log_apply(bigint)', 'pgbully.log_get_stats()',
-    'pgbully.replicate_entry(text)', 'pgbully.get_applied_index()')
-{
-    is($n1->safe_psql('postgres',
-            "SELECT to_regprocedure('$fn') IS NULL"),
-        't', "$fn is not declared");
-}
+# The log functions are declared STRICT where they take arguments.
+is($n1->safe_psql('postgres', <<'SQL'),
+SELECT string_agg(p.oid::regprocedure::text, ',' ORDER BY 1)
+FROM pg_proc p
+WHERE p.pronamespace = 'pgbully'::regnamespace
+  AND p.proname IN ('replicate_entry', 'log_append', 'log_commit', 'log_apply',
+                    'log_get_entry', 'record_applied_index')
+  AND NOT p.proisstrict
+SQL
+    '', 'the log functions that take arguments are STRICT');
 
 # ---------------------------------------------------------------------------
 # 6-local. Local writes touch one node only

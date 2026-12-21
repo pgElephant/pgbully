@@ -220,6 +220,7 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     int32       leader = PG_GETARG_INT32(0);
     int64       term = PG_GETARG_INT64(1);
     int64       leader_kv = PG_ARGISNULL(2) ? 0 : PG_GETARG_INT64(2);
+    int64       leader_log = (PG_NARGS() < 4 || PG_ARGISNULL(3)) ? 0 : PG_GETARG_INT64(3);
     int64       cur;
     int64       our_kv;
     bool        leader_behind;
@@ -236,6 +237,8 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
      */
     if (leader != PgbCtl->my_node_id && leader_kv > PgbCtl->leader_kv_version)
         PgbCtl->leader_kv_version = leader_kv;
+    if (leader != PgbCtl->my_node_id && leader_log > PgbCtl->leader_log_index)
+        PgbCtl->leader_log_index = leader_log;
     our_kv = PgbCtl->kv_version;
 
     if (term > PgbCtl->term)

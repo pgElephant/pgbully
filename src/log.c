@@ -1,0 +1,1159 @@
+/*-------------------------------------------------------------------------
+ *
+ * log.c
+ *      A leader-owned replicated log for pgBully.
+ *
+ * The log sits next to the key/value store and is built the same way, on
+ * the one thing the Bully algorithm provides: a single agreed leader with a
+ * monotonic term.
+ *
+ *   appends      are accepted only on the leader, which numbers entries
+ *                densely from 1 and records the term each was written in.
+ *                Appends are serialized, and the leader stores each entry
+ *                in a transaction of its own, over a loopback connection,
+ *                before it pushes the entry to anyone.  An append therefore
+ *                takes effect at once and is not undone if the caller's
+ *                transaction rolls back, exactly like nextval(); that is what
+ *                keeps the indexes dense and every peer's copy matching the
+ *                leader's.
+ *
+ *   replication  the appending backend then pushes the entry to every
+ *                reachable peer.  A peer refuses an entry from a sender
+ *                whose term is older than its own, so a deposed leader cannot
+ *                write through it, and where it already holds a different
+ *                entry at the same index it keeps the one with the higher
+ *                term.
+ *
+ *   commit       an entry is committed once a majority of the configured
+ *                nodes, the leader included, holds it.  Followers learn the
+ *                leader's commit index with every entry pushed to them and
+ *                with every catch-up.
+ *
+ *   catch-up     the leader advertises its last index on every heartbeat;
+ *                a follower that is behind pulls what it missed before
+ *                answering a read, or at once with log_sync_with_leader().
+ *                "Behind" is measured from the highest index below which the
+ *                follower holds every entry, so a lost push is pulled even
+ *                after later pushes arrived.
+ *
+ *   new leaders  Bully elects the highest reachable id, not the node with
+ *                the longest log, so before its first append in a term a
+ *                leader pulls every entry it lacks from its reachable peers.
+ *                Without that, a node that was down while entries were
+ *                committed could win the election on its id and overwrite
+ *                them.
+ *
+ * What this is not: a consensus log.  Commit needs a majority to hold an
+ * entry, but leadership is still decided by id, so a partition can elect a
+ * leader on each side, and an entry that only the losing side committed is
+ * replaced when the partition heals.  It suits ordered, cluster-scoped
+ * events; it does not replace a consensus system for data that must never
+ * be lost.
+ *
+ * The applied index -- how far the application has consumed the log -- is
+ * kept in pgbully.log_state so that it survives a restart.  Unlike appends,
+ * log_commit(), log_apply() and record_applied_index() are this node's own
+ * bookkeeping and are part of the caller's transaction.
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "access/xact.h"
+#include "catalog/namespace.h"
+#include "executor/spi.h"
+#include "fmgr.h"
+#include "funcapi.h"
+#include "libpq-fe.h"
+#include "miscadmin.h"
+#include "storage/lock.h"
+#include "storage/lwlock.h"
+#include "utils/acl.h"
+#include "utils/builtins.h"
+#include "utils/lsyscache.h"
+
+#include "compat.h"
+#include "pgbully.h"
+
+PG_FUNCTION_INFO_V1(pgbully_replicate_entry);
+PG_FUNCTION_INFO_V1(pgbully_log_append);
+PG_FUNCTION_INFO_V1(pgbully_log_commit);
+PG_FUNCTION_INFO_V1(pgbully_log_apply);
+PG_FUNCTION_INFO_V1(pgbully_log_get_entry);
+PG_FUNCTION_INFO_V1(pgbully_log_get_stats);
+PG_FUNCTION_INFO_V1(pgbully_log_sync_with_leader);
+PG_FUNCTION_INFO_V1(pgbully_get_applied_index);
+PG_FUNCTION_INFO_V1(pgbully_record_applied_index);
+
+PG_FUNCTION_INFO_V1(pgbully_rpc_log_apply);
+PG_FUNCTION_INFO_V1(pgbully_rpc_log_since);
+
+/* Advisory lock keys that serialize appends on the leader ("pgbl", 1). */
+#define LOG_LOCK_KEY1   0x7067626C
+#define LOG_LOCK_KEY2   1
+
+/* -------------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------------- */
+
+static void
+require_shmem(void)
+{
+    if (!pgbully_attach_shmem())
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("pgbully is not active"),
+                 errhint("Add \"pgbully\" to shared_preload_libraries and "
+                         "restart the server.")));
+}
+
+static bool
+am_leader(void)
+{
+    bool        leader;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    leader = (PgbCtl->state == PGB_LEADER &&
+              PgbCtl->leader_id == PgbCtl->my_node_id);
+    LWLockRelease(PgbCtl->lock);
+
+    return leader;
+}
+
+static void
+require_leader(const char *what)
+{
+    int32       leader;
+
+    if (am_leader())
+        return;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    leader = PgbCtl->leader_id;
+    LWLockRelease(PgbCtl->lock);
+
+    if (leader == PGBULLY_NO_LEADER)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("cannot %s: this node is not the leader and no "
+                        "leader is known", what),
+                 errhint("Wait for an election to settle, then retry.")));
+
+    ereport(ERROR,
+            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+             errmsg("cannot %s: this node is not the leader", what),
+             errdetail("Node %d currently leads the cluster.", leader),
+             errhint("Log entries must be appended on the leader.")));
+}
+
+static void
+count_error(void)
+{
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    PgbCtl->log_errors++;
+    LWLockRelease(PgbCtl->lock);
+}
+
+/* Run a query returning one bigint.  Caller must be inside SPI. */
+static int64
+spi_int64(const char *sql, int nargs, Oid *types, Datum *args)
+{
+    int64       v = 0;
+    int         rc;
+
+    rc = SPI_execute_with_args(sql, nargs, types, args, NULL, false, 1);
+    if (rc == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        bool        isnull;
+        Datum       d = SPI_getbinval(SPI_tuptable->vals[0],
+                                      SPI_tuptable->tupdesc, 1, &isnull);
+
+        if (!isnull)
+            v = DatumGetInt64(d);
+    }
+    return v;
+}
+
+/*
+ * The highest index below which this node holds every entry.  Caller must be
+ * inside SPI.
+ */
+static int64
+contiguous_index(void)
+{
+    return spi_int64(
+        "SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pgbully.log WHERE log_index = 1)"
+        "            THEN 0"
+        "            ELSE (SELECT min(l.log_index) FROM pgbully.log l"
+        "                   WHERE NOT EXISTS (SELECT 1 FROM pgbully.log m"
+        "                                      WHERE m.log_index = l.log_index + 1))"
+        "       END",
+        0, NULL, NULL);
+}
+
+/*
+ * Re-seed the shared counters from the table after a restart.  Caller must
+ * be inside SPI.
+ */
+static void
+log_ensure_seeded(void)
+{
+    int64       last;
+    int64       committed;
+    int64       synced;
+    bool        needed;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    needed = !PgbCtl->log_seeded;
+    LWLockRelease(PgbCtl->lock);
+
+    if (!needed)
+        return;
+
+    last = spi_int64("SELECT coalesce(max(log_index), 0) FROM pgbully.log",
+                     0, NULL, NULL);
+    committed = spi_int64("SELECT coalesce(max(log_index), 0) FROM pgbully.log"
+                          " WHERE committed", 0, NULL, NULL);
+    synced = contiguous_index();
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    if (!PgbCtl->log_seeded)
+    {
+        if (last > PgbCtl->log_index)
+            PgbCtl->log_index = last;
+        if (committed > PgbCtl->log_commit_index)
+            PgbCtl->log_commit_index = committed;
+        if (synced > PgbCtl->log_synced)
+            PgbCtl->log_synced = synced;
+        PgbCtl->log_seeded = true;
+    }
+    LWLockRelease(PgbCtl->lock);
+}
+
+/*
+ * Record that this node holds the entry at idx, and entries up to committed
+ * are committed.  The contiguous mark moves only when idx is the very next
+ * index, or, with contiguous set, whenever idx is past it.
+ */
+static void
+note_log(int64 idx, int64 committed, bool contiguous)
+{
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    if (idx > PgbCtl->log_index)
+        PgbCtl->log_index = idx;
+    if (contiguous ? idx > PgbCtl->log_synced : idx == PgbCtl->log_synced + 1)
+        PgbCtl->log_synced = idx;
+    if (committed > PgbCtl->log_commit_index)
+        PgbCtl->log_commit_index = committed;
+    LWLockRelease(PgbCtl->lock);
+}
+
+/*
+ * Store one entry, keeping whichever entry at that index has the higher
+ * term.  Caller must be inside SPI.  Returns true if the entry landed.
+ */
+static bool
+log_store(int64 log_index, int64 term, const char *data, bool committed)
+{
+    Oid         types[4] = {INT8OID, INT8OID, TEXTOID, BOOLOID};
+    Datum       values[4];
+    int         rc;
+
+    values[0] = Int64GetDatum(log_index);
+    values[1] = Int64GetDatum(term);
+    values[2] = CStringGetTextDatum(data);
+    values[3] = BoolGetDatum(committed);
+
+    rc = SPI_execute_with_args(
+        "INSERT INTO pgbully.log AS l (log_index, term, data, committed)"
+        " VALUES ($1, $2, $3, $4)"
+        " ON CONFLICT (log_index) DO UPDATE"
+        "    SET term = excluded.term,"
+        "        data = excluded.data,"
+        "        committed = excluded.committed,"
+        "        applied = (l.applied AND l.term = excluded.term),"
+        "        created_at = CASE WHEN l.term = excluded.term"
+        "                          THEN l.created_at ELSE now() END"
+        "  WHERE excluded.term > l.term"
+        "     OR (excluded.term = l.term AND excluded.committed AND NOT l.committed)",
+        4, types, values, NULL, false, 0);
+
+    if (rc != SPI_OK_INSERT)
+        ereport(ERROR,
+                (errcode(ERRCODE_INTERNAL_ERROR),
+                 errmsg("pgbully: could not store log entry " INT64_FORMAT,
+                        log_index)));
+
+    return SPI_processed > 0;
+}
+
+/* Mark every entry up to upto committed.  Caller must be inside SPI. */
+static void
+log_mark_committed(int64 upto)
+{
+    Oid         types[1] = {INT8OID};
+    Datum       values[1];
+
+    values[0] = Int64GetDatum(upto);
+    SPI_execute_with_args("UPDATE pgbully.log SET committed = true"
+                          " WHERE log_index <= $1 AND NOT committed",
+                          1, types, values, NULL, false, 0);
+}
+
+/* Members of the cluster, this node included. */
+static int
+cluster_size(void)
+{
+    int         n = 0;
+    int         i;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    for (i = 0; i < PgbCtl->npeers; i++)
+        if (PgbCtl->peers[i].in_use)
+            n++;
+    LWLockRelease(PgbCtl->lock);
+
+    return n > 0 ? n : 1;
+}
+
+/*
+ * Copy out the peer list.  *self is set to this node's own entry, which the
+ * leader uses to store its entries in transactions of their own.  Returns the
+ * number of peers copied.
+ */
+static int
+copy_peers(PgbPeer *peers, PgbPeer *self, bool *have_self, int64 *term)
+{
+    int         npeers;
+    int         i;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    npeers = PgbCtl->npeers;
+    memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);
+    *have_self = false;
+    for (i = 0; i < npeers; i++)
+    {
+        if (peers[i].in_use && peers[i].node_id == PgbCtl->my_node_id)
+        {
+            *self = peers[i];
+            *have_self = true;
+        }
+    }
+    *term = PgbCtl->term;
+    LWLockRelease(PgbCtl->lock);
+
+    return npeers;
+}
+
+/*
+ * Store an entry on this node in a transaction of its own, through the same
+ * rpc_log_apply() the peers run.  Raises if it cannot.
+ */
+static void
+store_on_self(const PgbPeer *self, int64 idx, int64 entry_term,
+              const char *data, int64 commit_index, int64 term)
+{
+    if (pgbully_send_log_apply(self, idx, entry_term, data, commit_index,
+                               term) != PGB_RPC_OK)
+        ereport(ERROR,
+                (errcode(ERRCODE_CONNECTION_FAILURE),
+                 errmsg("pgbully: could not store log entry " INT64_FORMAT
+                        " on this node", idx),
+                 errdetail("The leader stores its own entries over a loopback "
+                           "connection to its pgbully.nodes address, "
+                           "\"%s\".", self->conninfo)));
+}
+
+/*
+ * As leader, pull the entries this node lacks from every reachable peer,
+ * once per term.  Caller holds the append lock.
+ */
+static void
+log_leader_sync(const PgbPeer *self, PgbPeer *peers, int npeers, int64 term)
+{
+    int64       synced_term;
+    int64       from;
+    int         i;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    synced_term = PgbCtl->log_synced_term;
+    from = PgbCtl->log_synced;
+    LWLockRelease(PgbCtl->lock);
+
+    if (synced_term == term)
+        return;
+
+    for (i = 0; i < npeers; i++)
+    {
+        void       *raw = NULL;
+        PGresult   *res;
+        int         n;
+        int         r;
+
+        if (!peers[i].in_use || peers[i].node_id == self->node_id)
+            continue;
+
+        CHECK_FOR_INTERRUPTS();
+
+        if (pgbully_fetch_log_since(&peers[i], from, &raw) != PGB_RPC_OK)
+            continue;
+
+        res = (PGresult *) raw;
+        n = PQntuples(res);
+        for (r = 0; r < n; r++)
+        {
+            int64       idx = strtoll(PQgetvalue(res, r, 0), NULL, 10);
+            int64       et = strtoll(PQgetvalue(res, r, 1), NULL, 10);
+            bool        comm = (PQgetvalue(res, r, 3)[0] == 't');
+
+            store_on_self(self, idx, et, PQgetvalue(res, r, 2),
+                          comm ? idx : 0, term);
+        }
+        PQclear(res);
+
+        if (n > 0)
+            ereport(LOG,
+                    (errmsg("pgbully: took %d log entr%s from node %d before "
+                            "appending in term " INT64_FORMAT,
+                            n, n == 1 ? "y" : "ies", peers[i].node_id, term)));
+    }
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    PgbCtl->log_synced_term = term;
+    LWLockRelease(PgbCtl->lock);
+}
+
+/*
+ * Append an entry on the leader and replicate it.  Returns whether a
+ * majority holds it, in which case it is committed.
+ */
+static bool
+append_entry(int64 entry_term, const char *data)
+{
+    PgbPeer     peers[PGBULLY_MAX_NODES];
+    PgbPeer     self;
+    bool        have_self;
+    int         npeers;
+    int64       term;
+    LOCKTAG     tag;
+    volatile bool committed = false;
+
+    npeers = copy_peers(peers, &self, &have_self, &term);
+    if (!have_self)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("cannot append to the log: this node is not in pgbully.nodes"),
+                 errhint("The leader stores its own entries through its own "
+                         "pgbully.nodes address.")));
+
+    SPI_connect();
+    log_ensure_seeded();
+    SPI_finish();
+
+    /*
+     * A session-level lock, so it is released here and not held until the
+     * caller commits; an error has to release it by hand.
+     */
+    SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, LOG_LOCK_KEY1, LOG_LOCK_KEY2, 2);
+    (void) LockAcquire(&tag, ExclusiveLock, true, false);
+
+    PG_TRY();
+    {
+        int64       idx;
+        int64       commit_index;
+        int         acked = 0;
+        int         i;
+
+        log_leader_sync(&self, peers, npeers, term);
+
+        LWLockAcquire(PgbCtl->lock, LW_SHARED);
+        idx = PgbCtl->log_index + 1;
+        commit_index = PgbCtl->log_commit_index;
+        LWLockRelease(PgbCtl->lock);
+
+        store_on_self(&self, idx, entry_term, data, commit_index, term);
+
+        for (i = 0; i < npeers; i++)
+        {
+            if (!peers[i].in_use || peers[i].node_id == self.node_id)
+                continue;
+
+            CHECK_FOR_INTERRUPTS();
+
+            if (pgbully_send_log_apply(&peers[i], idx, entry_term, data,
+                                       commit_index, term) == PGB_RPC_OK)
+                acked++;
+        }
+
+        if (acked + 1 >= cluster_size() / 2 + 1)
+        {
+            /* Mark it committed here too, again in its own transaction. */
+            store_on_self(&self, idx, entry_term, data, idx, term);
+
+            /*
+             * Tell the peers it is committed, so their copies say so without
+             * waiting for the next entry or a catch-up.  Best effort, like
+             * the push itself.
+             */
+            for (i = 0; i < npeers; i++)
+            {
+                if (!peers[i].in_use || peers[i].node_id == self.node_id)
+                    continue;
+                CHECK_FOR_INTERRUPTS();
+                (void) pgbully_send_log_apply(&peers[i], idx, entry_term, data,
+                                              idx, term);
+            }
+
+            LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+            PgbCtl->log_replicated++;
+            LWLockRelease(PgbCtl->lock);
+            committed = true;
+        }
+    }
+    PG_CATCH();
+    {
+        LockRelease(&tag, ExclusiveLock, true);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    LockRelease(&tag, ExclusiveLock, true);
+
+    return committed;
+}
+
+/* True if the current role may write pgbully.log; see may_write_store(). */
+static bool
+may_write_log(void)
+{
+    Oid         rel = get_relname_relid("log", get_namespace_oid("pgbully", true));
+
+    if (!OidIsValid(rel))
+        return false;
+    return pg_class_aclcheck(rel, GetUserId(),
+                             ACL_INSERT | ACL_UPDATE) == ACLCHECK_OK;
+}
+
+/*
+ * Pull whatever this follower is missing from the leader, and the commit
+ * state of what it already holds.  Caller must be inside SPI.  Returns true
+ * if it now holds every entry the leader had advertised.
+ */
+static bool
+log_catch_up(void)
+{
+    PgbPeer     leader_peer;
+    int32       leader_id;
+    int64       from;
+    int64       advertised;
+    bool        found = false;
+    void       *raw = NULL;
+    PGresult   *res;
+    int64       highest = 0;
+    int64       committed = 0;
+    int64       synced;
+    int         n;
+    int         i;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    leader_id = PgbCtl->leader_id;
+    from = Min(PgbCtl->log_synced, PgbCtl->log_commit_index);
+    advertised = PgbCtl->leader_log_index;
+    if (leader_id != PGBULLY_NO_LEADER && leader_id != PgbCtl->my_node_id)
+    {
+        for (i = 0; i < PgbCtl->npeers; i++)
+        {
+            if (PgbCtl->peers[i].in_use &&
+                PgbCtl->peers[i].node_id == leader_id)
+            {
+                leader_peer = PgbCtl->peers[i];
+                found = true;
+                break;
+            }
+        }
+    }
+    LWLockRelease(PgbCtl->lock);
+
+    if (!found)
+        return false;
+
+    if (pgbully_fetch_log_since(&leader_peer, from, &raw) != PGB_RPC_OK)
+        return false;
+
+    res = (PGresult *) raw;
+    n = PQntuples(res);
+    for (i = 0; i < n; i++)
+    {
+        int64       idx = strtoll(PQgetvalue(res, i, 0), NULL, 10);
+        int64       term = strtoll(PQgetvalue(res, i, 1), NULL, 10);
+        bool        comm = (PQgetvalue(res, i, 3)[0] == 't');
+
+        log_store(idx, term, PQgetvalue(res, i, 2), comm);
+        if (idx > highest)
+            highest = idx;
+        if (comm && idx > committed)
+            committed = idx;
+    }
+    PQclear(res);
+
+    if (committed > 0)
+        log_mark_committed(committed);
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    PgbCtl->repl_received += n;
+    LWLockRelease(PgbCtl->lock);
+
+    /*
+     * The leader's log has no holes, so this node now holds every entry up
+     * to the highest one fetched.
+     */
+    note_log(highest, committed, true);
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    synced = PgbCtl->log_synced;
+    LWLockRelease(PgbCtl->lock);
+
+    return synced >= advertised;
+}
+
+/*
+ * Before a read on a follower: catch up if behind, unless the transaction is
+ * read-only or the role may not write the log, in which case answer from the
+ * local copy.
+ */
+static void
+log_freshen(void)
+{
+    bool        behind;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    behind = (PgbCtl->state != PGB_LEADER &&
+              PgbCtl->leader_log_index > PgbCtl->log_synced);
+    LWLockRelease(PgbCtl->lock);
+
+    if (behind && !XactReadOnly && may_write_log())
+        log_catch_up();
+}
+
+/* -------------------------------------------------------------------------
+ * Appends -- leader only
+ * ------------------------------------------------------------------------- */
+
+/*
+ * replicate_entry(entry_data) -> boolean
+ *
+ * Append an entry in the current term.  true once a majority holds it and it
+ * is committed; NULL if it was stored and sent but a majority did not
+ * confirm it, in which case it may still be committed later.
+ */
+Datum
+pgbully_replicate_entry(PG_FUNCTION_ARGS)
+{
+    char       *data;
+    int64       term;
+    volatile bool committed = false;
+    int64       cmd;
+    MemoryContext caller_cxt = CurrentMemoryContext;
+
+    require_shmem();
+    require_leader("replicate an entry");
+
+    data = text_to_cstring(PG_GETARG_TEXT_PP(0));
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    term = PgbCtl->term;
+    LWLockRelease(PgbCtl->lock);
+
+    cmd = pgbully_command_begin(PGB_CMD_LOG_APPEND, 0, NULL);
+    PG_TRY();
+    {
+        committed = append_entry(term, data);
+    }
+    PG_CATCH();
+    {
+        pgbully_command_fail_from_error(cmd, caller_cxt);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    if (!committed)
+    {
+        pgbully_command_finish(cmd, PGB_CMD_PROPOSED,
+                               "a majority did not confirm the entry");
+        PG_RETURN_NULL();
+    }
+
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
+    PG_RETURN_BOOL(true);
+}
+
+/*
+ * log_append(term, data) -> boolean
+ *
+ * Append an entry recorded under the given term.  The term may be older than
+ * the current one, but not newer, and not older than the last entry's: a log
+ * never goes back in time.  false, counted as an error, if it is refused;
+ * true once the entry is stored and sent.
+ */
+Datum
+pgbully_log_append(PG_FUNCTION_ARGS)
+{
+    int64       entry_term = PG_GETARG_INT64(0);
+    char       *data;
+    int64       current;
+    int64       last_term;
+    int64       cmd;
+    MemoryContext caller_cxt = CurrentMemoryContext;
+
+    require_shmem();
+    require_leader("append to the log");
+
+    data = text_to_cstring(PG_GETARG_TEXT_PP(1));
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    current = PgbCtl->term;
+    LWLockRelease(PgbCtl->lock);
+
+    cmd = pgbully_command_begin(PGB_CMD_LOG_APPEND, 0, NULL);
+
+    SPI_connect();
+    last_term = spi_int64("SELECT coalesce((SELECT term FROM pgbully.log"
+                          " ORDER BY log_index DESC LIMIT 1), 0)",
+                          0, NULL, NULL);
+    SPI_finish();
+
+    if (entry_term <= 0 || entry_term > current || entry_term < last_term)
+    {
+        char        reason[PGBULLY_CMD_ERROR_LEN];
+
+        snprintf(reason, sizeof(reason),
+                 "term " INT64_FORMAT " is outside " INT64_FORMAT ".."
+                 INT64_FORMAT, entry_term,
+                 last_term > 0 ? last_term : 1, current);
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, reason);
+        count_error();
+        PG_RETURN_BOOL(false);
+    }
+
+    PG_TRY();
+    {
+        (void) append_entry(entry_term, data);
+    }
+    PG_CATCH();
+    {
+        pgbully_command_fail_from_error(cmd, caller_cxt);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
+    PG_RETURN_BOOL(true);
+}
+
+/* -------------------------------------------------------------------------
+ * Commit and apply -- this node's bookkeeping
+ * ------------------------------------------------------------------------- */
+
+/*
+ * log_commit(index) -> boolean
+ *
+ * Mark every entry up to index committed on this node.  false, counted as an
+ * error, if this node holds no entry at index.
+ */
+Datum
+pgbully_log_commit(PG_FUNCTION_ARGS)
+{
+    int64       idx = PG_GETARG_INT64(0);
+    Oid         types[1] = {INT8OID};
+    Datum       args[1];
+    bool        present;
+    int64       cmd;
+
+    require_shmem();
+
+    cmd = pgbully_command_begin(PGB_CMD_LOG_COMMIT, 0, NULL);
+    args[0] = Int64GetDatum(idx);
+
+    SPI_connect();
+    log_ensure_seeded();
+    present = spi_int64("SELECT count(*) FROM pgbully.log WHERE log_index = $1",
+                        1, types, args) == 1;
+    if (present)
+        log_mark_committed(idx);
+    SPI_finish();
+
+    if (!present)
+    {
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, "no entry at that index");
+        count_error();
+        PG_RETURN_BOOL(false);
+    }
+
+    note_log(0, idx, false);
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
+    PG_RETURN_BOOL(true);
+}
+
+/* Set the persisted applied index.  Caller must be inside SPI. */
+static void
+store_applied_index(int64 idx, bool only_forward)
+{
+    Oid         types[1] = {INT8OID};
+    Datum       args[1];
+
+    args[0] = Int64GetDatum(idx);
+
+    if (only_forward)
+        SPI_execute_with_args(
+            "INSERT INTO pgbully.log_state AS s (applied_index) VALUES ($1)"
+            " ON CONFLICT (id) DO UPDATE"
+            "    SET applied_index = greatest(s.applied_index, excluded.applied_index)",
+            1, types, args, NULL, false, 0);
+    else
+        SPI_execute_with_args(
+            "INSERT INTO pgbully.log_state (applied_index) VALUES ($1)"
+            " ON CONFLICT (id) DO UPDATE SET applied_index = excluded.applied_index",
+            1, types, args, NULL, false, 0);
+
+    SPI_execute_with_args("UPDATE pgbully.log SET applied = (log_index <= $1)"
+                          " WHERE applied <> (log_index <= $1 AND committed)",
+                          1, types, args, NULL, false, 0);
+}
+
+/*
+ * log_apply(index) -> boolean
+ *
+ * Record that the application has applied every committed entry up to
+ * index.  false, counted as an error, if the entry at index is absent or not
+ * yet committed: an uncommitted entry may still be replaced.
+ */
+Datum
+pgbully_log_apply(PG_FUNCTION_ARGS)
+{
+    int64       idx = PG_GETARG_INT64(0);
+    Oid         types[1] = {INT8OID};
+    Datum       args[1];
+    bool        ready;
+    int64       cmd;
+
+    require_shmem();
+
+    cmd = pgbully_command_begin(PGB_CMD_LOG_APPLY, 0, NULL);
+    args[0] = Int64GetDatum(idx);
+
+    SPI_connect();
+    ready = spi_int64("SELECT count(*) FROM pgbully.log"
+                      " WHERE log_index = $1 AND committed",
+                      1, types, args) == 1;
+    if (ready)
+        store_applied_index(idx, true);
+    SPI_finish();
+
+    if (!ready)
+    {
+        pgbully_command_finish(cmd, PGB_CMD_FAILED,
+                               "no committed entry at that index");
+        count_error();
+        PG_RETURN_BOOL(false);
+    }
+
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
+    PG_RETURN_BOOL(true);
+}
+
+/* get_applied_index() -> bigint : 0 until something is recorded */
+Datum
+pgbully_get_applied_index(PG_FUNCTION_ARGS)
+{
+    int64       v;
+
+    require_shmem();
+
+    SPI_connect();
+    v = spi_int64("SELECT coalesce((SELECT applied_index FROM pgbully.log_state), 0)",
+                  0, NULL, NULL);
+    SPI_finish();
+
+    PG_RETURN_INT64(v);
+}
+
+/*
+ * record_applied_index(index) -> void
+ *
+ * Set the applied index outright -- for an application that tracks its own
+ * position and wants it persisted -- and mark the committed entries up to it
+ * applied.
+ */
+Datum
+pgbully_record_applied_index(PG_FUNCTION_ARGS)
+{
+    int64       idx = PG_GETARG_INT64(0);
+
+    require_shmem();
+
+    if (idx < 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("applied index must not be negative")));
+
+    SPI_connect();
+    store_applied_index(idx, false);
+    SPI_finish();
+
+    PG_RETURN_VOID();
+}
+
+/* -------------------------------------------------------------------------
+ * Reads -- any node
+ * ------------------------------------------------------------------------- */
+
+/* log_get_entry(index) -> text, NULL if this node holds no such entry */
+Datum
+pgbully_log_get_entry(PG_FUNCTION_ARGS)
+{
+    Oid         types[1] = {INT8OID};
+    Datum       args[1];
+    char       *result = NULL;
+    MemoryContext caller_cxt = CurrentMemoryContext;
+    int         rc;
+
+    require_shmem();
+
+    args[0] = PG_GETARG_DATUM(0);
+
+    SPI_connect();
+    log_ensure_seeded();
+    log_freshen();
+
+    /* read_only = false, so the read sees what log_freshen() just stored. */
+    rc = SPI_execute_with_args("SELECT data FROM pgbully.log WHERE log_index = $1",
+                               1, types, args, NULL, false, 1);
+    if (rc == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        bool        isnull;
+        Datum       d = SPI_getbinval(SPI_tuptable->vals[0],
+                                      SPI_tuptable->tupdesc, 1, &isnull);
+
+        /* Copy out of SPI memory, which SPI_finish() frees. */
+        if (!isnull)
+        {
+            MemoryContext spi_cxt = MemoryContextSwitchTo(caller_cxt);
+
+            result = text_to_cstring(DatumGetTextPP(d));
+            MemoryContextSwitchTo(spi_cxt);
+        }
+    }
+    SPI_finish();
+
+    if (result == NULL)
+        PG_RETURN_NULL();
+    PG_RETURN_TEXT_P(cstring_to_text(result));
+}
+
+/*
+ * log_get_stats() / log_get_replication_status() -> one row, as a set.
+ *
+ *   log_size      entries held on this node
+ *   last_index    highest index held
+ *   commit_index  highest index held and committed
+ *   last_applied  the recorded applied index
+ *   replicated    entries this node, as leader, got a majority to hold
+ *   committed     entries held and committed
+ *   applied       entries held and applied
+ *   errors        refused appends, commits and applies
+ */
+Datum
+pgbully_log_get_stats(PG_FUNCTION_ARGS)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    Datum       values[8];
+    bool        nulls[8];
+    int64       stats[6] = {0, 0, 0, 0, 0, 0};
+    int64       replicated;
+    int64       errors;
+    int         rc;
+    int         c;
+
+    require_shmem();
+
+    InitMaterializedSRF(fcinfo, 0);
+
+    SPI_connect();
+    log_ensure_seeded();
+    log_freshen();
+
+    rc = SPI_execute(
+        "SELECT count(*),"
+        "       coalesce(max(log_index), 0),"
+        "       coalesce(max(log_index) FILTER (WHERE committed), 0),"
+        "       coalesce((SELECT applied_index FROM pgbully.log_state), 0),"
+        "       count(*) FILTER (WHERE committed),"
+        "       count(*) FILTER (WHERE applied)"
+        " FROM pgbully.log", false, 1);
+    if (rc == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        for (c = 0; c < 6; c++)
+        {
+            bool        isnull;
+            Datum       d = SPI_getbinval(SPI_tuptable->vals[0],
+                                          SPI_tuptable->tupdesc, c + 1, &isnull);
+
+            stats[c] = isnull ? 0 : DatumGetInt64(d);
+        }
+    }
+    SPI_finish();
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    replicated = PgbCtl->log_replicated;
+    errors = PgbCtl->log_errors;
+    LWLockRelease(PgbCtl->lock);
+
+    memset(nulls, 0, sizeof(nulls));
+    values[0] = Int64GetDatum(stats[0]);
+    values[1] = Int64GetDatum(stats[1]);
+    values[2] = Int64GetDatum(stats[2]);
+    values[3] = Int64GetDatum(stats[3]);
+    values[4] = Int64GetDatum(replicated);
+    values[5] = Int64GetDatum(stats[4]);
+    values[6] = Int64GetDatum(stats[5]);
+    values[7] = Int64GetDatum(errors);
+
+    tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+
+    return (Datum) 0;
+}
+
+/*
+ * log_sync_with_leader() -> boolean
+ *
+ * Pull from the leader now, without waiting for a heartbeat.  true if this
+ * node then holds every entry the leader has advertised, or is itself the
+ * leader; false if no leader is reachable or this node is still behind.
+ */
+Datum
+pgbully_log_sync_with_leader(PG_FUNCTION_ARGS)
+{
+    bool        caught_up;
+
+    require_shmem();
+
+    if (am_leader())
+        PG_RETURN_BOOL(true);
+
+    SPI_connect();
+    log_ensure_seeded();
+    caught_up = log_catch_up();
+    SPI_finish();
+
+    PG_RETURN_BOOL(caught_up);
+}
+
+/* -------------------------------------------------------------------------
+ * Inbound replication
+ * ------------------------------------------------------------------------- */
+
+/*
+ * rpc_log_apply(log_index, term, data, commit_index, leader_term) -> bigint
+ *
+ * One entry from the leader -- or from this node itself, when it is the
+ * leader storing its own entry.  Refused, returning NULL, if the sender's
+ * term is older than ours.  Entries up to the leader's commit index are
+ * marked committed.  Returns the highest index this node holds afterwards.
+ */
+Datum
+pgbully_rpc_log_apply(PG_FUNCTION_ARGS)
+{
+    int64       idx = PG_GETARG_INT64(0);
+    int64       entry_term = PG_GETARG_INT64(1);
+    char       *data = text_to_cstring(PG_GETARG_TEXT_PP(2));
+    int64       commit_index = PG_GETARG_INT64(3);
+    int64       leader_term = PG_GETARG_INT64(4);
+    int64       our_term;
+    int64       now_at;
+    int64       committed;
+
+    require_shmem();
+
+    if (idx <= 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("log index must be positive")));
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    our_term = PgbCtl->term;
+    PgbCtl->repl_received++;
+    if (leader_term < our_term)
+        PgbCtl->repl_rejected++;
+    LWLockRelease(PgbCtl->lock);
+
+    if (leader_term < our_term)
+        PG_RETURN_NULL();
+
+    SPI_connect();
+    log_ensure_seeded();
+    log_store(idx, entry_term, data, idx <= commit_index);
+    committed = Min(commit_index, idx);
+    if (committed > 0)
+        log_mark_committed(committed);
+    SPI_finish();
+
+    note_log(idx, committed, false);
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    now_at = PgbCtl->log_index;
+    LWLockRelease(PgbCtl->lock);
+
+    PG_RETURN_INT64(now_at);
+}
+
+/*
+ * rpc_log_since(from_index) -> setof (log_index, term, data, committed)
+ *
+ * Every entry this node holds after from_index, for a peer catching up.
+ */
+Datum
+pgbully_rpc_log_since(PG_FUNCTION_ARGS)
+{
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+    Oid         types[1] = {INT8OID};
+    Datum       args[1];
+    uint64      i;
+    int         rc;
+
+    require_shmem();
+
+    InitMaterializedSRF(fcinfo, 0);
+
+    args[0] = PG_GETARG_DATUM(0);
+
+    SPI_connect();
+    rc = SPI_execute_with_args(
+        "SELECT log_index, term, data, committed FROM pgbully.log"
+        " WHERE log_index > $1 ORDER BY log_index",
+        1, types, args, NULL, true, 0);
+
+    if (rc == SPI_OK_SELECT)
+    {
+        for (i = 0; i < SPI_processed; i++)
+        {
+            Datum       values[4];
+            bool        nulls[4];
+            int         c;
+
+            for (c = 0; c < 4; c++)
+                values[c] = SPI_getbinval(SPI_tuptable->vals[i],
+                                          SPI_tuptable->tupdesc, c + 1,
+                                          &nulls[c]);
+
+            /* The data may be toasted; the tuplestore must own a plain copy. */
+            if (!nulls[2])
+                values[2] = PointerGetDatum(PG_DETOAST_DATUM_COPY(values[2]));
+
+            tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc,
+                                 values, nulls);
+        }
+    }
+    SPI_finish();
+
+    return (Datum) 0;
+}

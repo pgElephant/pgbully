@@ -111,11 +111,12 @@ way out — a node's `address` and `port` are recovered from its conninfo
 through libpq, and the internal `waiting` state is reported as `candidate`,
 since the interface knows only leader, follower and candidate.
 
-The interface also covers a replicated log and a key/value store, which the
-Bully algorithm does not provide. Those functions are declared with their full
-signatures and share one implementation that raises
-`ERRCODE_FEATURE_NOT_SUPPORTED`, so a caller probing for the capability gets
-an answer it can catch rather than "function does not exist".
+The interface also covers a key/value store (`src/kv.c`) and a replicated
+log (`src/log.c`). Both are built on what the Bully algorithm does provide, one
+agreed leader with a monotonic term: the leader numbers every write, pushes it
+to the members, and a member that missed something pulls it from the leader.
+Neither is a consensus store; see [the cluster API](cluster-api.md) for what
+each promises.
 
 ## Configuration plumbing (`src/config.c`)
 

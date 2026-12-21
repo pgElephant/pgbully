@@ -25,7 +25,8 @@ CREATE FUNCTION pgbully.rpc_coordinator(leader_id integer, term bigint)
     LANGUAGE C STRICT;
 
 CREATE FUNCTION pgbully.rpc_heartbeat(leader_id integer, term bigint,
-                                      kv_version bigint DEFAULT 0)
+                                      kv_version bigint DEFAULT 0,
+                                      log_index bigint DEFAULT 0)
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_rpc_heartbeat'
     LANGUAGE C;
@@ -43,6 +44,21 @@ CREATE FUNCTION pgbully.rpc_kv_since(from_version bigint,
     OUT version  bigint)
     RETURNS SETOF record
     AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_since'
+    LANGUAGE C STRICT;
+
+CREATE FUNCTION pgbully.rpc_log_apply(log_index bigint, term bigint, data text,
+                                      commit_index bigint, leader_term bigint)
+    RETURNS bigint
+    AS 'MODULE_PATHNAME', 'pgbully_rpc_log_apply'
+    LANGUAGE C STRICT;
+
+CREATE FUNCTION pgbully.rpc_log_since(from_index bigint,
+    OUT log_index bigint,
+    OUT term      bigint,
+    OUT data      text,
+    OUT committed boolean)
+    RETURNS SETOF record
+    AS 'MODULE_PATHNAME', 'pgbully_rpc_log_since'
     LANGUAGE C STRICT;
 
 -- ---------------------------------------------------------------------------
@@ -620,6 +636,84 @@ SELECT
 WHERE false;
 
 -- ---------------------------------------------------------------------------
+-- Replicated log.  Leader-owned and ordered; see docs/cluster-api.md for what
+-- a committed entry does and does not promise.
+-- ---------------------------------------------------------------------------
+CREATE TABLE pgbully.log (
+    log_index   bigint      PRIMARY KEY CHECK (log_index > 0),
+    term        bigint      NOT NULL,
+    data        text        NOT NULL,
+    committed   boolean     NOT NULL DEFAULT false,
+    applied     boolean     NOT NULL DEFAULT false,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE pgbully.log_state (
+    id            boolean   PRIMARY KEY DEFAULT true CHECK (id),
+    applied_index bigint    NOT NULL DEFAULT 0
+);
+
+SELECT pg_catalog.pg_extension_config_dump('pgbully.log', '');
+SELECT pg_catalog.pg_extension_config_dump('pgbully.log_state', '');
+
+-- Append an entry in the current term.  Leader only.  true once a majority
+-- holds it; NULL if a majority did not confirm it in time.
+CREATE FUNCTION pgbully.replicate_entry(entry_data text)
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_replicate_entry'
+    LANGUAGE C STRICT;
+
+-- Append an entry under an explicit term.  Leader only.
+CREATE FUNCTION pgbully.log_append(term bigint, data text)
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_log_append'
+    LANGUAGE C STRICT;
+
+CREATE FUNCTION pgbully.log_commit(index bigint)
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_log_commit'
+    LANGUAGE C STRICT;
+
+CREATE FUNCTION pgbully.log_apply(index bigint)
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_log_apply'
+    LANGUAGE C STRICT;
+
+CREATE FUNCTION pgbully.log_get_entry(index bigint)
+    RETURNS text
+    AS 'MODULE_PATHNAME', 'pgbully_log_get_entry'
+    LANGUAGE C STRICT;
+
+CREATE FUNCTION pgbully.log_get_stats()
+    RETURNS TABLE(log_size bigint, last_index bigint, commit_index bigint,
+                  last_applied bigint, replicated bigint, committed bigint,
+                  applied bigint, errors bigint)
+    AS 'MODULE_PATHNAME', 'pgbully_log_get_stats'
+    LANGUAGE C;
+
+CREATE FUNCTION pgbully.log_get_replication_status()
+    RETURNS TABLE(log_size bigint, last_index bigint, commit_index bigint,
+                  last_applied bigint, replicated bigint, committed bigint,
+                  applied bigint, errors bigint)
+    AS 'MODULE_PATHNAME', 'pgbully_log_get_stats'
+    LANGUAGE C;
+
+CREATE FUNCTION pgbully.log_sync_with_leader()
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_log_sync_with_leader'
+    LANGUAGE C;
+
+CREATE FUNCTION pgbully.get_applied_index()
+    RETURNS bigint
+    AS 'MODULE_PATHNAME', 'pgbully_get_applied_index'
+    LANGUAGE C;
+
+CREATE FUNCTION pgbully.record_applied_index(index bigint)
+    RETURNS void
+    AS 'MODULE_PATHNAME', 'pgbully_record_applied_index'
+    LANGUAGE C STRICT;
+
+-- ---------------------------------------------------------------------------
 -- Table and view privileges.  Function privileges are set in one place, at
 -- the end of this script.
 -- ---------------------------------------------------------------------------
@@ -631,6 +725,8 @@ GRANT SELECT ON pgbully.kv_status TO PUBLIC;
 GRANT SELECT ON pgbully.endpoint_hashkv TO PUBLIC;
 GRANT SELECT ON pgbully.snapshot_status TO PUBLIC;
 GRANT SELECT ON pgbully.watch_status TO PUBLIC;
+GRANT SELECT ON pgbully.log TO PUBLIC;
+GRANT SELECT ON pgbully.log_state TO PUBLIC;
 
 
 
@@ -685,3 +781,8 @@ GRANT EXECUTE ON FUNCTION pgbully.kv_get(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgbully.kv_exists(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgbully.kv_list_keys() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgbully.kv_get_stats() TO PUBLIC;
+
+GRANT EXECUTE ON FUNCTION pgbully.log_get_entry(bigint) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.log_get_stats() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.log_get_replication_status() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_applied_index() TO PUBLIC;
