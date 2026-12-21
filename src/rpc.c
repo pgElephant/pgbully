@@ -185,7 +185,8 @@ pgbully_rpc_coordinator(PG_FUNCTION_ARGS)
     mark_peer_seen(leader);
     if (term >= PgbCtl->term && leader != PgbCtl->my_node_id)
     {
-        PgbCtl->term = term;
+        if (term > PgbCtl->term)
+            pgbully_set_term(term);
         PgbCtl->leader_id = leader;
         PgbCtl->state = PGB_FOLLOWER;
         PgbCtl->last_heartbeat = GetCurrentTimestamp();
@@ -240,7 +241,7 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     if (term > PgbCtl->term)
     {
         /* A newer leader exists -- follow it unconditionally. */
-        PgbCtl->term = term;
+        pgbully_set_term(term);
         PgbCtl->leader_id = leader;
         PgbCtl->state = PGB_FOLLOWER;
         PgbCtl->last_heartbeat = GetCurrentTimestamp();

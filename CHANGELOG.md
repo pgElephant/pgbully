@@ -14,6 +14,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- The election term is kept in `pgbully.term` in the data directory, so a
+  restarted leader no longer comes back behind its followers and has its
+  pushes ignored until it wins again (#29).
 - `kv_put()`, `kv_delete()` and `kv_reset()` push to the peers when the
   leader's transaction commits instead of before; a rolled-back write no
   longer reaches the followers, and `PREPARE TRANSACTION` is refused after

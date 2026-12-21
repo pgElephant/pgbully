@@ -352,7 +352,7 @@ become_leader(void)
     int         i;
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
-    PgbCtl->term++;
+    pgbully_set_term(PgbCtl->term + 1);
     PgbCtl->state = PGB_LEADER;
     PgbCtl->leader_id = PgbCtl->my_node_id;
     PgbCtl->leader_since = GetCurrentTimestamp();
@@ -454,7 +454,7 @@ send_heartbeats(void)
         {
             PgbCtl->state = PGB_FOLLOWER;
             PgbCtl->leader_id = PGBULLY_NO_LEADER;
-            PgbCtl->term = observed_term;
+            pgbully_set_term(observed_term);
             PgbCtl->last_heartbeat = GetCurrentTimestamp();
         }
         LWLockRelease(PgbCtl->lock);

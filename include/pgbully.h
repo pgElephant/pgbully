@@ -212,6 +212,7 @@ extern Size pgbully_shmem_size(void);
 extern void pgbully_shmem_request(void);
 extern void pgbully_shmem_startup(void);
 extern bool pgbully_attach_shmem(void);     /* attach from a normal backend */
+extern void pgbully_set_term(int64 term);   /* caller holds PgbCtl->lock */
 
 /* ---- config.c ---- */
 extern void pgbully_define_gucs(void);
