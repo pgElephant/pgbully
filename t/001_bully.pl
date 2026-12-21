@@ -134,8 +134,16 @@ ok(wait_for_leader($nodes[1], 2, 'disabled top node'),
     'node 2 leads while node 3 is disabled');
 ok(wait_for_leader($nodes[0], 2, 'disabled top node'),
     'node 1 follows node 2');
-is($nodes[2]->safe_psql('postgres', 'SELECT pgbully.leader() IS NULL'),
-    't', 'the disabled node claims no leader');
+# Node 3's backends decline elections as soon as they see the reload, but its
+# worker may still be finishing a round as leader; wait for it to stand down.
+ok(wait_for_leader($nodes[2], 'none', 'disabled node stands down'),
+    'the disabled node claims no leader');
+# Heartbeats from node 2 keep arriving; none may make node 3 report a leader.
+is($nodes[2]->safe_psql('postgres', q{
+SELECT count(*) FILTER (WHERE l IS NOT NULL)
+FROM (SELECT pgbully.leader() AS l, pg_sleep(0.1)
+      FROM generate_series(1, 30)) s}),
+    '0', 'and keeps claiming none while heartbeats arrive');
 
 $nodes[2]->append_conf('postgresql.conf', "pgbully.enabled = on\n");
 $nodes[2]->reload;
