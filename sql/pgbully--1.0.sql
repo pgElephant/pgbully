@@ -37,6 +37,19 @@ CREATE FUNCTION pgbully.rpc_kv_apply(key text, value text, deleted boolean,
     AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_apply'
     LANGUAGE C;
 
+-- Hold an uncommitted write, invisible, until the leader commits or discards
+-- it.  Returns this node's term, or NULL if the row predates a reset here.
+CREATE FUNCTION pgbully.rpc_kv_stage(key text, value text, deleted boolean,
+                                     version bigint, term bigint)
+    RETURNS bigint
+    AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_stage'
+    LANGUAGE C;
+
+CREATE FUNCTION pgbully.rpc_kv_discard(key text, version bigint)
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_discard'
+    LANGUAGE C STRICT;
+
 CREATE FUNCTION pgbully.rpc_kv_since(from_version bigint,
     OUT key      text,
     OUT value    text,
@@ -268,6 +281,8 @@ CREATE FUNCTION pgbully.get_queue_status()
 
 -- Recent key/value writes and membership changes on this node, and how each
 -- one ended: pending, proposed (sent, outcome unconfirmed), applied or failed.
+-- For a key/value write, version is the version it took, acked the nodes
+-- holding it (the leader included) and needed the number that is a majority.
 CREATE FUNCTION pgbully.get_command_status()
     RETURNS TABLE(
         command_id     bigint,
@@ -277,7 +292,10 @@ CREATE FUNCTION pgbully.get_command_status()
         node_id        integer,
         key            text,
         client_id      text,
-        error_message  text)
+        error_message  text,
+        version        bigint,
+        acked          integer,
+        needed         integer)
     AS 'MODULE_PATHNAME', 'pgbully_get_command_status'
     LANGUAGE C;
 
@@ -451,15 +469,17 @@ FROM pgbully.get_nodes() n,
 -- ===========================================================================
 -- Key/value store
 --
--- Leader-owned and best-effort replicated: writes are accepted only on the
--- leader, stamped with the current term and the next version, and pushed to
--- every reachable peer before the call returns.  A follower that fell behind
--- pulls what it missed before answering a read, so a node that was down heals
--- itself once it is back.
+-- Leader-owned and replicated: writes are accepted only on the leader,
+-- stamped with the current term and the next version, held on the peers
+-- (pending, invisible) before the call returns, and made visible there when
+-- the leader's transaction commits.  kv_put() and kv_delete() report whether
+-- a majority held the write.  A follower that fell behind pulls what it
+-- missed before answering a read, so a node that was down heals itself once
+-- it is back.
 --
--- This is not a quorum store.  A write is durable on the leader and best
--- effort everywhere else, so a partition can strand recent writes on the side
--- that loses the election.  It is meant for cluster-scoped configuration that
+-- This is not a quorum store.  A write is durable on the leader, but
+-- elections never look at who holds what, so a partition can strand recent
+-- writes on the side that loses the election.  It is meant for cluster-scoped configuration that
 -- every node should be able to read locally -- not for data you cannot lose.
 -- ===========================================================================
 
@@ -490,11 +510,26 @@ CREATE TABLE pgbully.kv_state (
 
 SELECT pg_catalog.pg_extension_config_dump('pgbully.kv_state', '');
 
+-- Writes the leader has sent but not yet committed, held here until its
+-- commit makes them visible in pgbully.kv or its rollback discards them.  No
+-- read looks at this table.  Transient, so not dumped.
+CREATE TABLE pgbully.kv_pending (
+    key         text        NOT NULL,
+    value       text,
+    deleted     boolean     NOT NULL DEFAULT false,
+    version     bigint      NOT NULL,
+    term        bigint      NOT NULL,
+    held_at     timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (key, version)
+);
+
 COMMENT ON TABLE pgbully.kv IS
     'Replicated key/value rows. Tombstones (deleted = true) are kept so that '
     'deletions replicate; pgbully.kv_compact() clears them.';
 
--- Store a key.  Leader only; raises on a follower, naming the leader.
+-- Store a key.  Leader only; raises on a follower, naming the leader.  True
+-- once a majority of the nodes holds the write, NULL if that is not confirmed
+-- within pgbully.kv_write_timeout, false if the write was rejected.
 CREATE FUNCTION pgbully.kv_put(key text, value text)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_kv_put'
@@ -506,7 +541,8 @@ CREATE FUNCTION pgbully.kv_get(key text)
     AS 'MODULE_PATHNAME', 'pgbully_kv_get'
     LANGUAGE C STRICT;
 
--- Delete a key.  Leader only.  Returns false if it was not there.
+-- Delete a key.  Leader only.  Returns false if it was not there, and
+-- otherwise answers like kv_put().
 CREATE FUNCTION pgbully.kv_delete(key text)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_kv_delete'
@@ -718,8 +754,11 @@ CREATE VIEW pgbully.log_status AS
 SELECT pgbully.node_id() AS node_id, s.*
 FROM pgbully.log_get_stats() s;
 
+-- The interface's eight columns; get_command_status() carries more.
 CREATE VIEW pgbully.command_status AS
-SELECT * FROM pgbully.get_command_status();
+SELECT command_id, command_type, status, queued, node_id, key, client_id,
+       error_message
+FROM pgbully.get_command_status();
 
 CREATE VIEW pgbully.apply_queue_status AS
 SELECT * FROM pgbully.get_apply_queue_stats();
@@ -731,6 +770,7 @@ SELECT * FROM pgbully.get_apply_queue_stats();
 
 GRANT SELECT ON pgbully.kv TO PUBLIC;
 GRANT SELECT ON pgbully.kv_state TO PUBLIC;
+GRANT SELECT ON pgbully.kv_pending TO PUBLIC;
 GRANT SELECT ON pgbully.kv_store_status TO PUBLIC;
 GRANT SELECT ON pgbully.kv_status TO PUBLIC;
 GRANT SELECT ON pgbully.endpoint_hashkv TO PUBLIC;

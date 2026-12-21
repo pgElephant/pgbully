@@ -18,9 +18,13 @@
  *                and the version is newer than what it already holds, so a
  *                deposed leader's late writes are dropped on arrival.
  *
- *   replication  the writing backend pushes the row to every reachable peer
- *                before returning.  Best effort: an unreachable peer does not
- *                fail the write.
+ *   replication  before kv_put()/kv_delete() return, the row is held on the
+ *                peers -- pending, invisible -- and the call reports whether
+ *                a majority holds it: true, or NULL after
+ *                pgbully.kv_write_timeout.  The leader's commit pushes the
+ *                row to every reachable peer and makes it visible; its
+ *                rollback discards it.  An unreachable peer does not fail
+ *                the write.
  *
  *   catch-up     the leader advertises its version on every heartbeat.  A
  *                follower that finds itself behind pulls the rows it missed
@@ -30,9 +34,10 @@
  *   reads        are local, and therefore may be stale by up to one
  *                heartbeat.
  *
- * What this is not: quorum-replicated.  A write is durable on the leader and
- * best-effort everywhere else, so a partition can strand recent writes on the
- * side that loses the election.  Do not use it for anything that must not be
+ * What this is not: quorum-replicated.  A write is durable on the leader, and
+ * kv_put() can report that a majority held it, but elections never look at
+ * who holds what, so a partition can strand recent writes on the side that
+ * loses the election.  Do not use it for anything that must not be
  * lost.  It is meant for cluster-scoped configuration -- which node is
  * active, where a job should run -- that any node can read without a round
  * trip.
@@ -59,6 +64,8 @@
 #include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/resowner.h"
+#include "utils/timestamp.h"
 
 #include "compat.h"
 #include "pgbully.h"
@@ -79,6 +86,8 @@ PG_FUNCTION_INFO_V1(pgbully_kv_delete_local);
 /* inbound replication handlers, called by the leader over libpq */
 PG_FUNCTION_INFO_V1(pgbully_rpc_kv_apply);
 PG_FUNCTION_INFO_V1(pgbully_rpc_kv_since);
+PG_FUNCTION_INFO_V1(pgbully_rpc_kv_stage);
+PG_FUNCTION_INFO_V1(pgbully_rpc_kv_discard);
 
 /* -------------------------------------------------------------------------
  * Helpers
@@ -294,6 +303,8 @@ apply_reset(int64 version)
     values[0] = Int64GetDatum(version);
     SPI_execute_with_args("DELETE FROM pgbully.kv WHERE version < $1",
                           1, types, values, NULL, false, 0);
+    SPI_execute_with_args("DELETE FROM pgbully.kv_pending WHERE version < $1",
+                          1, types, values, NULL, false, 0);
     raise_marks(version, version, version);
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
@@ -435,15 +446,22 @@ replicate_row(const char *key, const char *value, bool deleted,
 /* -------------------------------------------------------------------------
  * Replication at commit
  *
- * A write is pushed to the peers only once the leader's transaction commits.
- * The pushes go over separate autocommit connections, so sending them from
- * inside the transaction would hand the peers a row the leader might still
- * roll back -- and a peer, once it has a row, keeps it.  Each write queues
- * its push instead, and the commit callback sends the queue.
+ * A write becomes visible on the peers only once the leader's transaction
+ * commits.  The pushes go over separate autocommit connections, so making
+ * the row visible from inside the transaction would hand the peers a row the
+ * leader might still roll back -- and a peer, once it has a row, keeps it.
+ * Each write queues its push instead, and the commit callback sends the
+ * queue.
  *
- * The queue lives in TopTransactionContext and is dropped on abort.  Every
- * entry remembers the subtransaction that queued it, so rolling back to a
- * savepoint drops that savepoint's pushes and keeps the rest.
+ * kv_put() and kv_delete() also hold the row on the peers before they
+ * return, so that they can say whether a majority has it (see stage_write()).
+ * A held row is pending: kept in pgbully.kv_pending, invisible to every read,
+ * and made visible only by the push at commit.  When the write is rolled
+ * back instead, the peers that were sent it are told to drop it.
+ *
+ * The queue lives in TopTransactionContext.  Every entry remembers the
+ * subtransaction that queued it, so rolling back to a savepoint moves that
+ * savepoint's entries to the discard list and keeps the rest.
  * ------------------------------------------------------------------------- */
 
 typedef struct PendingPush
@@ -454,11 +472,67 @@ typedef struct PendingPush
     int64       version;
     int64       term;
     int         level;          /* transaction nest level that queued it */
+
+    /* kv_put()/kv_delete() only; cmd is 0 for anything else */
+    int64       cmd;            /* command id in the command ring */
+    int32       needed;         /* nodes that make a majority */
+    int32       acked;          /* nodes that held it, the leader included */
+    int         npeers;         /* peers it was offered to */
+    int32       peer_ids[PGBULLY_MAX_NODES];
+    bool        sent[PGBULLY_MAX_NODES];    /* the row went out to this one */
+    bool        held[PGBULLY_MAX_NODES];    /* and it confirmed holding it */
 } PendingPush;
 
 static List *pending_pushes = NIL;
+static List *discarded_pushes = NIL;
 static bool push_callbacks_registered = false;
 
+/* Find a peer by id in the current membership.  False if it has gone. */
+static bool
+lookup_peer(int32 node_id, PgbPeer *out)
+{
+    bool        found = false;
+    int         i;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    for (i = 0; i < PgbCtl->npeers; i++)
+    {
+        if (PgbCtl->peers[i].in_use && PgbCtl->peers[i].node_id == node_id)
+        {
+            *out = PgbCtl->peers[i];
+            found = true;
+            break;
+        }
+    }
+    LWLockRelease(PgbCtl->lock);
+    return found;
+}
+
+/*
+ * Tell every peer a rolled-back write was sent to that it is not coming.
+ * A peer that misses this drops the row on its own later; see catch_up().
+ */
+static void
+send_discards(List *pushes)
+{
+    ListCell   *lc;
+
+    foreach(lc, pushes)
+    {
+        PendingPush *pp = (PendingPush *) lfirst(lc);
+        int         i;
+
+        for (i = 0; i < pp->npeers; i++)
+        {
+            PgbPeer     peer;
+
+            if (pp->sent[i] && lookup_peer(pp->peer_ids[i], &peer))
+                pgbully_send_kv_discard(&peer, pp->key, pp->version);
+        }
+    }
+}
+
+/* Push the committed writes, and record on each command how far it got. */
 static void
 send_pending(List *pushes)
 {
@@ -467,8 +541,44 @@ send_pending(List *pushes)
     foreach(lc, pushes)
     {
         PendingPush *pp = (PendingPush *) lfirst(lc);
+        int         applied;
 
-        replicate_row(pp->key, pp->value, pp->deleted, pp->version, pp->term);
+        applied = 1 + replicate_row(pp->key, pp->value, pp->deleted,
+                                    pp->version, pp->term);
+
+        if (pp->cmd <= 0)
+            continue;
+
+        if (applied >= pp->needed)
+            pgbully_command_report(pp->cmd, PGB_CMD_APPLIED, NULL,
+                                   pp->version, applied, pp->needed);
+        else
+        {
+            char        msg[PGBULLY_CMD_ERROR_LEN];
+
+            snprintf(msg, sizeof(msg),
+                     "committed on the leader and applied on %d of %d "
+                     "required nodes; the others apply it when they catch up",
+                     applied, pp->needed);
+            pgbully_command_report(pp->cmd, PGB_CMD_PROPOSED, msg,
+                                   pp->version, applied, pp->needed);
+        }
+    }
+}
+
+/* Mark the commands of rolled-back writes as failed. */
+static void
+fail_commands(List *pushes, const char *why)
+{
+    ListCell   *lc;
+
+    foreach(lc, pushes)
+    {
+        PendingPush *pp = (PendingPush *) lfirst(lc);
+
+        if (pp->cmd > 0)
+            pgbully_command_report(pp->cmd, PGB_CMD_FAILED, why,
+                                   pp->version, pp->acked, pp->needed);
     }
 }
 
@@ -476,6 +586,7 @@ static void
 push_xact_callback(XactEvent event, void *arg)
 {
     List       *pushes = pending_pushes;
+    List       *discards = discarded_pushes;
 
     switch (event)
     {
@@ -492,33 +603,39 @@ push_xact_callback(XactEvent event, void *arg)
             break;
 
         case XACT_EVENT_COMMIT:
+        case XACT_EVENT_ABORT:
+        case XACT_EVENT_PREPARE:
             pending_pushes = NIL;
-            if (pushes == NIL)
+            discarded_pushes = NIL;
+            if (event == XACT_EVENT_ABORT)
+            {
+                fail_commands(pushes, "the transaction was rolled back");
+                discards = list_concat(discards, pushes);
+                pushes = NIL;
+            }
+            if (pushes == NIL && discards == NIL)
                 break;
 
             /*
-             * The transaction has committed, so an error here could not undo
-             * it; it would only turn into a PANIC.  Pushing is best effort
-             * anyway -- a peer that misses one pulls it later -- so report the
-             * failure and move on.
+             * The transaction has ended, so an error here could not change
+             * its outcome; it would only turn into a PANIC.  Pushing is best
+             * effort anyway -- a peer that misses a push or a discard settles
+             * the row when it next catches up -- so report the failure and
+             * move on.
              */
             PG_TRY();
             {
+                send_discards(discards);
                 send_pending(pushes);
             }
             PG_CATCH();
             {
                 FlushErrorState();
                 ereport(WARNING,
-                        (errmsg("pgbully: could not push committed key/value writes to the peers"),
-                         errdetail("The peers will pull them when they next catch up.")));
+                        (errmsg("pgbully: could not tell the peers the outcome of key/value writes"),
+                         errdetail("The peers settle them when they next catch up.")));
             }
             PG_END_TRY();
-            break;
-
-        case XACT_EVENT_ABORT:
-        case XACT_EVENT_PREPARE:
-            pending_pushes = NIL;
             break;
 
         default:
@@ -540,8 +657,20 @@ push_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
     {
         foreach(lc, pending_pushes)
         {
-            if (((PendingPush *) lfirst(lc))->level >= level)
+            PendingPush *pp = (PendingPush *) lfirst(lc);
+
+            if (pp->level >= level)
+            {
+                MemoryContext old = MemoryContextSwitchTo(TopTransactionContext);
+
+                if (pp->cmd > 0)
+                    pgbully_command_report(pp->cmd, PGB_CMD_FAILED,
+                                           "rolled back to a savepoint",
+                                           pp->version, pp->acked, pp->needed);
+                discarded_pushes = lappend(discarded_pushes, pp);
+                MemoryContextSwitchTo(old);
                 pending_pushes = foreach_delete_current(pending_pushes, lc);
+            }
         }
     }
     else if (event == SUBXACT_EVENT_COMMIT_SUB)
@@ -557,10 +686,13 @@ push_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
     }
 }
 
-/* Queue a row to be pushed to every peer when this transaction commits. */
-static void
+/*
+ * Queue a row to be pushed to every peer when this transaction commits.
+ * cmd is the command to report the outcome on, or 0.
+ */
+static PendingPush *
 queue_push(const char *key, const char *value, bool deleted,
-           int64 version, int64 term)
+           int64 version, int64 term, int64 cmd)
 {
     MemoryContext old;
     PendingPush *pp;
@@ -573,15 +705,187 @@ queue_push(const char *key, const char *value, bool deleted,
     }
 
     old = MemoryContextSwitchTo(TopTransactionContext);
-    pp = palloc(sizeof(PendingPush));
+    pp = palloc0(sizeof(PendingPush));
     pp->key = pstrdup(key);
     pp->value = value ? pstrdup(value) : NULL;
     pp->deleted = deleted;
     pp->version = version;
     pp->term = term;
     pp->level = GetCurrentTransactionNestLevel();
+    pp->cmd = cmd;
     pending_pushes = lappend(pending_pushes, pp);
     MemoryContextSwitchTo(old);
+
+    return pp;
+}
+
+/* -------------------------------------------------------------------------
+ * Holding a write on a majority
+ *
+ * The Bully algorithm gives no quorum, so pgBully cannot make the commit
+ * itself depend on the peers.  What kv_put() and kv_delete() can do is find
+ * out, before they return, whether a majority of the configured nodes holds
+ * the row, durably, ready to make it visible at the leader's commit:
+ *
+ *   true   a majority -- the leader counted as one -- holds the row.  It
+ *          becomes visible on each of them when the caller's transaction
+ *          commits, and not at all if it rolls back.
+ *   NULL   no majority confirmed within pgbully.kv_write_timeout.  The write
+ *          is still part of the caller's transaction and, if that commits,
+ *          is applied on the leader and pushed to the peers as usual.
+ *   false  the write was rejected: a peer is at a newer term, so this node is
+ *          no longer the leader it thinks it is.  Nothing was written.
+ *
+ * A held row lives in pgbully.kv_pending on the peer, where no read sees it.
+ * It is settled by the push at commit, by a discard at rollback, or -- when
+ * either message is lost -- from the leader's committed rows the next time
+ * the peer catches up.
+ * ------------------------------------------------------------------------- */
+
+typedef enum StageOutcome
+{
+    STAGE_CONFIRMED,
+    STAGE_UNCONFIRMED,
+    STAGE_REJECTED
+} StageOutcome;
+
+static StageOutcome
+stage_write(PendingPush *pp, int64 *higher_term)
+{
+    PgbPeer     all[PGBULLY_MAX_NODES];
+    PgbPeer     others[PGBULLY_MAX_NODES];
+    int         npeers;
+    int         nothers = 0;
+    int32       my_id;
+    int         total;
+    int         held;
+    int         i;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    npeers = PgbCtl->npeers;
+    my_id = PgbCtl->my_node_id;
+    memcpy(all, PgbCtl->peers, sizeof(PgbPeer) * npeers);
+    LWLockRelease(PgbCtl->lock);
+
+    for (i = 0; i < npeers; i++)
+    {
+        if (!all[i].in_use)
+            continue;
+        if (all[i].node_id != my_id)
+        {
+            pp->peer_ids[nothers] = all[i].node_id;
+            others[nothers++] = all[i];
+        }
+    }
+    pp->npeers = nothers;
+
+    total = nothers + 1;
+    pp->needed = total / 2 + 1;
+    pp->acked = 1;
+    *higher_term = 0;
+
+    if (pp->acked >= pp->needed)
+        return STAGE_CONFIRMED;
+    if (pgbully_kv_write_timeout_ms <= 0)
+        return STAGE_UNCONFIRMED;
+
+    held = pgbully_stage_kv_write(others, nothers, pp->key, pp->value,
+                                  pp->deleted, pp->version, pp->term,
+                                  TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                                              pgbully_kv_write_timeout_ms),
+                                  pp->needed - 1, pp->sent, pp->held,
+                                  higher_term);
+    pp->acked = 1 + held;
+
+    if (*higher_term > 0)
+        return STAGE_REJECTED;
+    return pp->acked >= pp->needed ? STAGE_CONFIRMED : STAGE_UNCONFIRMED;
+}
+
+/*
+ * Delete the held rows a newer leader has made meaningless.  A node that
+ * leads holds nothing pending for itself, so anything left over is from a
+ * term in which it followed.  Once per term per backend.  Caller must be
+ * inside SPI.
+ */
+static void
+purge_old_pending(int64 term)
+{
+    static int64 purged_term = -1;
+    Oid         types[1] = {INT8OID};
+    Datum       values[1];
+
+    if (term == purged_term)
+        return;
+
+    values[0] = Int64GetDatum(term);
+    SPI_execute_with_args("DELETE FROM pgbully.kv_pending WHERE term < $1",
+                          1, types, values, NULL, false, 0);
+    purged_term = term;
+}
+
+/*
+ * A row for key at version has been applied, or found superseded: drop every
+ * held row for the key it settles.  Caller must be inside SPI.
+ */
+static void
+settle_pending(const char *key, int64 version)
+{
+    Oid         types[2] = {TEXTOID, INT8OID};
+    Datum       values[2];
+
+    values[0] = CStringGetTextDatum(key);
+    values[1] = Int64GetDatum(version);
+    SPI_execute_with_args("DELETE FROM pgbully.kv_pending"
+                          " WHERE key = $1 AND version <= $2",
+                          2, types, values, NULL, false, 0);
+}
+
+/* The lowest version held pending on this node, or 0.  Inside SPI. */
+static int64
+oldest_pending(void)
+{
+    int64       v = 0;
+
+    if (SPI_execute("SELECT min(version) FROM pgbully.kv_pending", true, 1)
+        == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        bool        isnull;
+        Datum       d = SPI_getbinval(SPI_tuptable->vals[0],
+                                      SPI_tuptable->tupdesc, 1, &isnull);
+
+        if (!isnull)
+            v = DatumGetInt64(d);
+    }
+    return v;
+}
+
+/*
+ * Drop the held rows a catch-up has just shown the leader does not have.
+ *
+ * Every row the leader committed, or superseded, was settled as the answer
+ * was applied, so what is left was rolled back -- and its discard lost -- or
+ * belongs to a transaction still open on the leader.  The two look alike
+ * from here, so a row is dropped only once it can no longer be the second:
+ * it was written under an older term, or it has been held longer than
+ * pgbully.kv_write_timeout.  Dropping one that does commit later loses
+ * nothing: the commit pushes the row in full, as for any write.  Inside SPI.
+ */
+static void
+expire_pending(void)
+{
+    Oid         types[2] = {INT8OID, INT8OID};
+    Datum       values[2];
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    values[0] = Int64GetDatum(PgbCtl->term);
+    LWLockRelease(PgbCtl->lock);
+    values[1] = Int64GetDatum((int64) pgbully_kv_write_timeout_ms);
+
+    SPI_execute_with_args("DELETE FROM pgbully.kv_pending"
+                          " WHERE term < $1"
+                          "    OR held_at < now() - $2 * interval '1 millisecond'",
+                          2, types, values, NULL, false, 0);
 }
 
 /*
@@ -596,6 +900,7 @@ catch_up(bool force)
 {
     PgbPeer     leader_peer;
     int64       from;
+    int64       fetch_from;
     int64       advertised;
     int32       leader_id;
     bool        found = false;
@@ -627,7 +932,20 @@ catch_up(bool force)
     if (!found || (!force && advertised <= from))
         return;
 
-    if (pgbully_fetch_kv_since(&leader_peer, from, &raw) != PGB_RPC_OK)
+    /*
+     * Ask from below the oldest row held pending as well, so the answer
+     * shows what became of each one: the leader's committed table either has
+     * the write, or a newer one for the key, or neither.
+     */
+    fetch_from = from;
+    {
+        int64       oldest = oldest_pending();
+
+        if (oldest > 0 && oldest - 1 < fetch_from)
+            fetch_from = oldest - 1;
+    }
+
+    if (pgbully_fetch_kv_since(&leader_peer, fetch_from, &raw) != PGB_RPC_OK)
         return;
 
     res = (PGresult *) raw;
@@ -647,12 +965,17 @@ catch_up(bool force)
                 apply_reset(version);
         }
         else if (!before_reset(version))
+        {
             store_row(key, value, deleted, version, 0);
+            settle_pending(key, version);
+        }
         if (version > highest)
             highest = version;
     }
 
     PQclear(res);
+
+    expire_pending();
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     PgbCtl->repl_received += n;
@@ -827,18 +1150,162 @@ bump(int64 *counter)
  * Writes -- leader only
  * ------------------------------------------------------------------------- */
 
-/* kv_put(key, value) -> boolean */
+/*
+ * Write one row on the leader and hold it on a majority: the body of kv_put()
+ * and kv_delete().  For a delete, value is NULL and the key must be live, or
+ * nothing is written and the result is false.  Returns the result, setting
+ * *isnull when it is NULL; see "Holding a write on a majority" above for what
+ * each answer means.
+ *
+ * The row is written in an internal subtransaction, so that a rejected write
+ * can be undone without failing the caller's transaction.
+ */
+static bool
+write_replicated(PgbCmdType type, const char *key, const char *value,
+                 bool deleted, bool *isnull)
+{
+    MemoryContext oldcxt = CurrentMemoryContext;
+    ResourceOwner oldowner = CurrentResourceOwner;
+    int64       term;
+    int64       cmd;
+    int64       higher = 0;
+    volatile bool existed = true;
+    volatile StageOutcome outcome = STAGE_CONFIRMED;
+    PendingPush *volatile pp = NULL;
+
+    *isnull = false;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    term = PgbCtl->term;
+    LWLockRelease(PgbCtl->lock);
+
+    cmd = pgbully_command_begin(type, 0, key);
+
+    BeginInternalSubTransaction(NULL);
+    MemoryContextSwitchTo(oldcxt);
+
+    PG_TRY();
+    {
+        int64       version = 0;
+
+        SPI_connect();
+        purge_old_pending(term);
+
+        if (deleted)
+        {
+            Oid         types[1] = {TEXTOID};
+            Datum       values[1];
+            int         rc;
+
+            values[0] = CStringGetTextDatum(key);
+            rc = SPI_execute_with_args(
+                "SELECT 1 FROM pgbully.kv WHERE key = $1 AND NOT deleted",
+                1, types, values, NULL, false, 1);
+            existed = (rc == SPI_OK_SELECT && SPI_processed == 1);
+        }
+
+        /*
+         * A delete writes a tombstone, not a DELETE: the row has to reach the
+         * peers, and a missing row cannot be replicated.  kv_compact() clears
+         * them later.
+         */
+        if (existed)
+        {
+            version = next_version();
+            store_row(key, value, deleted, version, term);
+        }
+        SPI_finish();
+
+        if (existed)
+        {
+            pp = queue_push(key, value, deleted, version, term, cmd);
+            outcome = stage_write(pp, &higher);
+        }
+
+        if (outcome == STAGE_REJECTED)
+            RollbackAndReleaseCurrentSubTransaction();
+        else
+            ReleaseCurrentSubTransaction();
+        MemoryContextSwitchTo(oldcxt);
+        CurrentResourceOwner = oldowner;
+    }
+    PG_CATCH();
+    {
+        ErrorData  *edata;
+
+        MemoryContextSwitchTo(oldcxt);
+        edata = CopyErrorData();
+        FlushErrorState();
+
+        RollbackAndReleaseCurrentSubTransaction();
+        MemoryContextSwitchTo(oldcxt);
+        CurrentResourceOwner = oldowner;
+
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, edata->message);
+        ReThrowError(edata);
+    }
+    PG_END_TRY();
+
+    if (!existed)
+    {
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, "key does not exist");
+        return false;
+    }
+
+    switch (outcome)
+    {
+        case STAGE_CONFIRMED:
+            bump(deleted ? &PgbCtl->kv_deletes : &PgbCtl->kv_puts);
+            /* Proposed until the transaction commits; see send_pending(). */
+            pgbully_command_report(cmd, PGB_CMD_PROPOSED, NULL,
+                                   pp->version, pp->acked, pp->needed);
+            return true;
+
+        case STAGE_UNCONFIRMED:
+            {
+                char        msg[PGBULLY_CMD_ERROR_LEN];
+
+                bump(deleted ? &PgbCtl->kv_deletes : &PgbCtl->kv_puts);
+                snprintf(msg, sizeof(msg),
+                         "not confirmed by a majority within %d ms: held on "
+                         "%d of %d required nodes",
+                         pgbully_kv_write_timeout_ms, pp->acked, pp->needed);
+                pgbully_command_report(cmd, PGB_CMD_PROPOSED, msg,
+                                       pp->version, pp->acked, pp->needed);
+                *isnull = true;
+                return false;
+            }
+
+        case STAGE_REJECTED:
+            {
+                char        msg[PGBULLY_CMD_ERROR_LEN];
+
+                snprintf(msg, sizeof(msg),
+                         "rejected: a peer is at term " INT64_FORMAT
+                         ", newer than this leader's term " INT64_FORMAT,
+                         higher, term);
+                pgbully_command_report(cmd, PGB_CMD_FAILED, msg,
+                                       pp->version, pp->acked, pp->needed);
+                ereport(WARNING,
+                        (errmsg("pgbully: key/value write rejected"),
+                         errdetail("A peer is at term " INT64_FORMAT
+                                   ", newer than this node's term " INT64_FORMAT
+                                   ", so this node no longer leads.",
+                                   higher, term)));
+                return false;
+            }
+    }
+    return false;               /* keep the compiler quiet */
+}
+
+/* kv_put(key, value) -> boolean, NULL when not confirmed in time */
 Datum
 pgbully_kv_put(PG_FUNCTION_ARGS)
 {
-    text       *key_txt;
-    text       *val_txt;
     char       *key;
-    char       *value;
-    int64       version;
-    int64       term;
-    int64       cmd;
-    MemoryContext caller_cxt = CurrentMemoryContext;
+    char       *value = NULL;
+    bool        result;
+    bool        isnull;
 
     require_shmem();
 
@@ -849,59 +1316,31 @@ pgbully_kv_put(PG_FUNCTION_ARGS)
 
     require_leader("store a key");
 
-    key_txt = PG_GETARG_TEXT_PP(0);
-    key = text_to_cstring(key_txt);
-
+    key = text_to_cstring(PG_GETARG_TEXT_PP(0));
     if (key[0] == '\0')
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("key must not be empty")));
 
-    if (PG_ARGISNULL(1))
-        value = NULL;
-    else
-    {
-        val_txt = PG_GETARG_TEXT_PP(1);
-        value = text_to_cstring(val_txt);
-    }
+    if (!PG_ARGISNULL(1))
+        value = text_to_cstring(PG_GETARG_TEXT_PP(1));
 
-    LWLockAcquire(PgbCtl->lock, LW_SHARED);
-    term = PgbCtl->term;
-    LWLockRelease(PgbCtl->lock);
-
-    cmd = pgbully_command_begin(PGB_CMD_KV_PUT, 0, key);
-    PG_TRY();
-    {
-        SPI_connect();
-        version = next_version();
-        store_row(key, value, false, version, term);
-        SPI_finish();
-
-        bump(&PgbCtl->kv_puts);
-
-        queue_push(key, value, false, version, term);
-    }
-    PG_CATCH();
-    {
-        pgbully_command_fail_from_error(cmd, caller_cxt);
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
-
-    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
-    PG_RETURN_BOOL(true);
+    result = write_replicated(PGB_CMD_KV_PUT, key, value, false, &isnull);
+    if (isnull)
+        PG_RETURN_NULL();
+    PG_RETURN_BOOL(result);
 }
 
-/* kv_delete(key) -> boolean : true if the key existed */
+/*
+ * kv_delete(key) -> boolean : false if the key did not exist, NULL when not
+ * confirmed in time
+ */
 Datum
 pgbully_kv_delete(PG_FUNCTION_ARGS)
 {
     char       *key;
-    int64       version = 0;
-    int64       term;
-    volatile bool existed = false;
-    int64       cmd;
-    MemoryContext caller_cxt = CurrentMemoryContext;
+    bool        result;
+    bool        isnull;
 
     require_shmem();
 
@@ -912,60 +1351,10 @@ pgbully_kv_delete(PG_FUNCTION_ARGS)
 
     key = text_to_cstring(PG_GETARG_TEXT_PP(0));
 
-    LWLockAcquire(PgbCtl->lock, LW_SHARED);
-    term = PgbCtl->term;
-    LWLockRelease(PgbCtl->lock);
-
-    cmd = pgbully_command_begin(PGB_CMD_KV_DELETE, 0, key);
-    PG_TRY();
-    {
-        Oid         types[1] = {TEXTOID};
-        Datum       values[1];
-        int         rc;
-
-        SPI_connect();
-
-        values[0] = CStringGetTextDatum(key);
-        rc = SPI_execute_with_args(
-            "SELECT 1 FROM pgbully.kv WHERE key = $1 AND NOT deleted",
-            1, types, values, NULL, true, 1);
-        existed = (rc == SPI_OK_SELECT && SPI_processed == 1);
-
-        if (existed)
-        {
-            /*
-             * A tombstone, not a DELETE: the row has to reach the peers, and
-             * a missing row cannot be replicated.  kv_compact() clears them
-             * later.
-             */
-            version = next_version();
-            store_row(key, NULL, true, version, term);
-        }
-
-        SPI_finish();
-
-        if (existed)
-        {
-            bump(&PgbCtl->kv_deletes);
-
-            queue_push(key, NULL, true, version, term);
-        }
-    }
-    PG_CATCH();
-    {
-        pgbully_command_fail_from_error(cmd, caller_cxt);
-        PG_RE_THROW();
-    }
-    PG_END_TRY();
-
-    if (!existed)
-    {
-        pgbully_command_finish(cmd, PGB_CMD_FAILED, "key does not exist");
-        PG_RETURN_BOOL(false);
-    }
-
-    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
-    PG_RETURN_BOOL(true);
+    result = write_replicated(PGB_CMD_KV_DELETE, key, NULL, true, &isnull);
+    if (isnull)
+        PG_RETURN_NULL();
+    PG_RETURN_BOOL(result);
 }
 
 /*
@@ -1062,7 +1451,7 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
      * the current term and the bumped version, or the peer fences it out
      * exactly as it would a deposed leader's write.
      */
-    queue_push("", NULL, true, version, term);
+    queue_push("", NULL, true, version, term, 0);
 
     pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
     PG_RETURN_BOOL(true);
@@ -1461,6 +1850,7 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
     {
         store_row(key, value, deleted, version, term);
         note_applied(version, false);
+        settle_pending(key, version);
     }
     SPI_finish();
 
@@ -1545,4 +1935,111 @@ pgbully_rpc_kv_since(PG_FUNCTION_ARGS)
     SPI_finish();
 
     return (Datum) 0;
+}
+
+/*
+ * rpc_kv_stage(key, value, deleted, version, term) -> bigint
+ *
+ * The leader asking this node to hold a write it has not committed yet.  The
+ * row goes into pgbully.kv_pending, where no read sees it, until the leader's
+ * commit pushes it with rpc_kv_apply() or its rollback discards it with
+ * rpc_kv_discard().  See catch_up() for when neither arrives.
+ *
+ * Returns this node's term.  A term above the sender's means the row was
+ * refused: the sender is no longer the leader.  NULL means the row was
+ * refused for predating a reset this node has applied.
+ */
+Datum
+pgbully_rpc_kv_stage(PG_FUNCTION_ARGS)
+{
+    Oid         types[5] = {TEXTOID, TEXTOID, BOOLOID, INT8OID, INT8OID};
+    Datum       values[5];
+    char        nulls[5] = {' ', ' ', ' ', ' ', ' '};
+    char       *key;
+    int64       version;
+    int64       term;
+    int64       our_term;
+
+    require_shmem();
+
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(2) || PG_ARGISNULL(3) || PG_ARGISNULL(4))
+        ereport(ERROR,
+                (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                 errmsg("key, deleted, version and term must not be null")));
+
+    key = text_to_cstring(PG_GETARG_TEXT_PP(0));
+    version = PG_GETARG_INT64(3);
+    term = PG_GETARG_INT64(4);
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    our_term = PgbCtl->term;
+    LWLockRelease(PgbCtl->lock);
+
+    if (term < our_term)
+        PG_RETURN_INT64(our_term);
+    if (key[0] == '\0')
+        PG_RETURN_NULL();
+
+    SPI_connect();
+    ensure_seeded();
+
+    if (before_reset(version))
+    {
+        SPI_finish();
+        PG_RETURN_NULL();
+    }
+
+    values[0] = PG_GETARG_DATUM(0);
+    if (PG_ARGISNULL(1))
+    {
+        values[1] = (Datum) 0;
+        nulls[1] = 'n';
+    }
+    else
+        values[1] = PG_GETARG_DATUM(1);
+    values[2] = PG_GETARG_DATUM(2);
+    values[3] = PG_GETARG_DATUM(3);
+    values[4] = PG_GETARG_DATUM(4);
+
+    /*
+     * Nothing to hold if the write, or a newer one for the key, is already
+     * visible here: the commit's push can overtake a slow stage call.
+     */
+    SPI_execute_with_args(
+        "INSERT INTO pgbully.kv_pending (key, value, deleted, version, term)"
+        " SELECT $1, $2, $3, $4, $5"
+        "  WHERE NOT EXISTS (SELECT 1 FROM pgbully.kv"
+        "                     WHERE key = $1 AND version >= $4)"
+        " ON CONFLICT (key, version) DO NOTHING",
+        5, types, values, nulls, false, 0);
+    SPI_finish();
+
+    PG_RETURN_INT64(our_term);
+}
+
+/*
+ * rpc_kv_discard(key, version) -> boolean
+ *
+ * The leader rolled back a write this node was holding.  True if it was here.
+ */
+Datum
+pgbully_rpc_kv_discard(PG_FUNCTION_ARGS)
+{
+    Oid         types[2] = {TEXTOID, INT8OID};
+    Datum       values[2];
+    bool        found;
+
+    require_shmem();
+
+    values[0] = PG_GETARG_DATUM(0);
+    values[1] = PG_GETARG_DATUM(1);
+
+    SPI_connect();
+    SPI_execute_with_args("DELETE FROM pgbully.kv_pending"
+                          " WHERE key = $1 AND version = $2",
+                          2, types, values, NULL, false, 0);
+    found = (SPI_processed > 0);
+    SPI_finish();
+
+    PG_RETURN_BOOL(found);
 }

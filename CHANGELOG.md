@@ -12,6 +12,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `log_apply()`, `log_get_entry()`, `log_get_stats()`,
   `log_get_replication_status()`, `log_sync_with_leader()`,
   `get_applied_index()` and `record_applied_index()` (#7).
+- `kv_put()` and `kv_delete()` hold the write on the peers before they
+  return and report whether a majority has it: `true`, `NULL` when that is
+  not confirmed within the new `pgbully.kv_write_timeout`, or `false` when a
+  peer at a newer term rejects it.  A held row waits, invisible, in the new
+  `pgbully.kv_pending` table until the leader commits or rolls back.
+  `get_command_status()` gains `version`, `acked` and `needed` columns and
+  follows each write to its outcome (#14).
 - The `endpoint_hashkv`, `snapshot_status` and `watch_status` views, which
   complete the etcd-style set (#6).
 - `pgbully.get_command_status()` lists recent key/value writes and membership

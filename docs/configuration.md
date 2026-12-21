@@ -56,6 +56,18 @@ All configuration is done through GUC parameters in `postgresql.conf` (or via
   Keep it well below `election_timeout`, since an election may contact several
   peers in sequence.
 
+### `pgbully.kv_write_timeout`
+
+- **Type:** integer (ms) · **Default:** `5000` (`5s`) · **Range:** `0` – `3600000` · **Context:** `USERSET`
+- How long `pgbully.kv_put()` and `pgbully.kv_delete()` wait for a majority of
+  the configured nodes to hold a write before returning `NULL` instead of
+  `true`. `0` does not wait for the peers at all: a write then returns `true`
+  only when the leader alone is a majority (a one-node cluster). Any session
+  may set it, for example `SET LOCAL pgbully.kv_write_timeout = '500ms'` for
+  one transaction. On a follower it also bounds how long a held write whose
+  outcome it never heard is kept before catch-up drops it. See
+  [what a write's result means](cluster-api.md#what-a-writes-result-means).
+
 ### `pgbully.enabled`
 
 - **Type:** boolean · **Default:** `on` · **Context:** `SIGHUP`
@@ -63,7 +75,7 @@ All configuration is done through GUC parameters in `postgresql.conf` (or via
   reports `follower` with no leader, and ignores election timers. Useful for
   draining a node for maintenance without removing it from `pgbully.nodes`.
 
-All three timeouts carry PostgreSQL's millisecond unit, so `'250ms'`, `'2s'`
+All four timeouts carry PostgreSQL's millisecond unit, so `'250ms'`, `'2s'`
 and `'1min'` are all accepted and `SHOW` reports them in the friendliest unit.
 A value outside the range above is rejected when the configuration is loaded.
 

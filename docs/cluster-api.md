@@ -173,7 +173,21 @@ a write whose result you did not see.
 | `node_id` | `integer` | The member added or removed; `NULL` for key/value commands |
 | `key` | `text` | The key written; `NULL` for other commands |
 | `client_id` | `text` | `<backend pid>.<sequence>`, unique per call |
-| `error_message` | `text` | Why a `failed` command failed |
+| `error_message` | `text` | Why a `failed` command failed, or why a `proposed` key/value write is not yet `applied` |
+| `version` | `bigint` | The version a key/value write took; `NULL` for other commands |
+| `acked` | `integer` | Nodes holding the write, the leader included: at first those that held it before `kv_put()`/`kv_delete()` returned, after the commit those it was applied on |
+| `needed` | `integer` | Nodes that make a majority of the configured membership |
+
+A key/value write goes through these states:
+
+| When | `status` | `error_message` |
+|---|---|---|
+| `kv_put()`/`kv_delete()` returned `true` | `proposed` | — |
+| returned `NULL` | `proposed` | `not confirmed by a majority within … ms: held on N of M required nodes` |
+| returned `false` (rejected) | `failed` | `rejected: a peer is at term …` |
+| the transaction committed and the push reached a majority | `applied` | — |
+| it committed but the push reached fewer | `proposed` | `committed on the leader and applied on N of M required nodes; …` |
+| it rolled back, whole or to a savepoint | `failed` | `the transaction was rolled back` / `rolled back to a savepoint` |
 
 The list lives in shared memory: it is per node, and it starts empty when
 PostgreSQL restarts.
@@ -267,18 +281,73 @@ cannot offer what a Raft-backed one does. It offers this instead:
 |---|---|
 | **Writes** | Accepted **only on the leader**. A write on a follower raises, naming the leader, rather than being forwarded — so you always know which node took your data. |
 | **Ordering** | Every write takes the next version from a counter the leader owns and carries the term it was written under. A peer applies a row only if the term is at least its own and the version beats what it holds, so a deposed leader's late writes are dropped on arrival. |
-| **Replication** | A write is part of the caller's transaction. The writing backend pushes the row to every reachable peer when that transaction commits, before the commit returns; a write that is rolled back, whole or to a savepoint, never leaves the leader. Best effort: an unreachable peer does not fail the write. `PREPARE TRANSACTION` is refused after a key/value write, since nothing would push it at `COMMIT PREPARED`. |
+| **Replication** | A write is part of the caller's transaction. Before `kv_put()`/`kv_delete()` return, the row is sent to every peer to *hold*: kept in `pgbully.kv_pending`, invisible to every read, and the call reports whether a majority holds it (see [what a write's result means](#what-a-writes-result-means)). When the transaction commits, the writing backend pushes the row to every reachable peer, before the commit returns, and that push makes it visible; when it rolls back, whole or to a savepoint, the peers are told to drop it, so a rolled-back write never becomes visible anywhere but in the leader's own transaction. An unreachable peer does not fail the write. `PREPARE TRANSACTION` is refused after a key/value write, since nothing would push it at `COMMIT PREPARED`. |
 | **Catch-up** | The leader advertises its version on every heartbeat. A follower that is behind pulls what it missed before answering a read. "Behind" is measured from the highest version below which it holds *every* row, not from the highest version it holds, so a push that was lost is pulled even after later pushes arrived; that mark is kept in `pgbully.kv_state` and survives a restart. Conversely, a follower that is *ahead* — because it led while the current leader was down — pushes what the leader is missing. A node that was down heals in both directions. |
 | **Reads** | Local, and so may be stale by up to one heartbeat. |
 
-> **This is not a quorum store.** A write is durable on the leader and best
-> effort everywhere else, so a network partition can strand recent writes on
+> **This is not a quorum store.** A write is durable on the leader, and
+> `kv_put()` can tell you that a majority held it, but no election ever looks
+> at who holds what: a network partition can still strand recent writes on
 > the side that loses the election. Do not put anything in it that you cannot
 > afford to lose.
 
+### What a write's result means
+
+`pgbully.kv_put()` and `pgbully.kv_delete()` wait, up to
+`pgbully.kv_write_timeout` (default `5s`), until a majority of the configured
+nodes — the leader counts as one — holds the write, and return:
+
+| Result | Meaning |
+|---|---|
+| `true` | A majority holds the write durably, the leader in its own transaction and each peer as a pending row. It becomes visible on all of them when your transaction commits, and nowhere if it rolls back. |
+| `NULL` | No majority confirmed within the timeout. The write is still part of your transaction: if it commits, it is applied on the leader and pushed to the peers like any other, so it may well end up everywhere. Check `pgbully.get_command_status()` to see how far it got. |
+| `false` | The write was rejected and nothing was written: a peer is at a newer term, so this node no longer leads (it learns so on the next heartbeat). `kv_delete()` also returns `false` for a key that was not there. |
+
+Majority means more than half of the members in `pgbully.nodes` (or as
+changed by `pgbully.add_node()`), whether they are up or not: two of two, two
+of three, three of four or five. A single-node cluster is its own majority, so
+there `true` costs nothing. With `kv_write_timeout = 0` the call does not wait
+for the peers at all and returns `NULL` unless the leader alone is a majority.
+
+Why the peers *hold* the row rather than apply it: the leader commits after
+the call returns, when your transaction does, and a write it rolls back must
+not appear on a follower. So a peer keeps the row in `pgbully.kv_pending`,
+where no read, catch-up or `endpoint_hashkv` sees it, until the leader's
+commit pushes it or its rollback discards it. If that message is lost — the
+leader crashed, the network dropped it — the peer settles the row the next
+time it catches up from the leader (on a read that finds it behind, or
+`pgbully.kv_sync()`): a write the leader committed, or overwrote since, is
+taken from the leader's table; one the leader does not have is dropped once it
+can no longer belong to a transaction still open there — it is older than
+`pgbully.kv_write_timeout`, or from an older term. A newer write of the same
+key, or a `kv_reset()`, also settles it.
+
+What `true` does **not** promise, under the Bully algorithm:
+
+- **That the write survives the leader.** pgBully elects the highest
+  reachable id, not the node with the most writes, and a new leader does not
+  promote the rows it holds pending: it cannot know whether the old leader
+  committed them. A write the leader committed reaches the others when the old
+  leader comes back and they catch up from it, or when it pushes its rows to a
+  new leader that is behind (see *Catch-up* above). If the old leader's data
+  is lost, so is the write.
+- **That the write is visible on a majority yet.** It is visible once your
+  transaction commits and the push reaches the peers; until then only your
+  transaction sees it. `get_command_status()` shows whether the commit's push
+  reached a majority (`applied`) or not (`proposed`).
+- **Linearizable reads.** Reads stay local and may be stale by up to a
+  heartbeat, majority or not.
+- **Protection from split brain.** In a partition each side may elect a
+  leader. The side without a majority returns `NULL` (or `false`) for every
+  write — the signal that it may be the minority — but a write that returned
+  `NULL` still commits locally if the transaction does.
+
 ### `pgbully.kv_put(key text, value text) → boolean`
 
-Store a key. Leader only.
+Store a key. Leader only. Returns `true` once a majority of the nodes holds
+the write, `NULL` if that is not confirmed within `pgbully.kv_write_timeout`,
+and `false` if the write was rejected; see
+[what a write's result means](#what-a-writes-result-means).
 
 ```sql
 SELECT pgbully.kv_put('app/mode', 'active');
@@ -302,7 +371,8 @@ and catches up from the leader first if this node has fallen behind.
 
 ### `pgbully.kv_delete(key text) → boolean`
 
-Delete a key. Leader only. Returns `false` if the key was not there.
+Delete a key. Leader only. Returns `false` if the key was not there, and
+otherwise answers like `kv_put()`: `true`, `NULL` or `false`.
 
 The row becomes a tombstone rather than disappearing, because a row that is
 gone cannot be replicated — a follower would otherwise never learn of the
@@ -401,6 +471,11 @@ ORDER  BY key;
 It is marked as extension configuration, so `pg_dump` includes its contents.
 Write to it only through the functions above — a direct `INSERT` is not
 replicated and does not move the version counter.
+
+Writes the leader has sent but not committed sit in `pgbully.kv_pending`
+(`key`, `value`, `deleted`, `version`, `term`, `held_at`) on each follower
+until they are settled. Nothing reads it but the store itself; it is there to
+look at, and is not dumped.
 
 ---
 

@@ -61,8 +61,11 @@ unchanged. See [cluster-api.md](cluster-api.md).
 Yes, with weaker guarantees than a Raft-backed one. Writes are accepted only
 on the leader, stamped with the term and a version, and pushed to every
 reachable peer; reads are local on any node; a node that was down catches up
-when it returns. It is not quorum-replicated, so a partition can strand recent
-writes on the losing side. Good for cluster-scoped configuration, wrong for
+when it returns. `kv_put()` and `kv_delete()` tell you whether a majority of
+the nodes held the write before they returned (`true`) or not within
+`pgbully.kv_write_timeout` (`NULL`), but the cluster never elects a leader by
+who holds the most writes, so that is a report, not a consensus commit: a
+partition can still strand recent writes on the losing side. Good for cluster-scoped configuration, wrong for
 anything you cannot lose. See
 [the key/value store](cluster-api.md#the-keyvalue-store).
 

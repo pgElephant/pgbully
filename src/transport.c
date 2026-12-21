@@ -22,9 +22,12 @@
  */
 #include "postgres.h"
 
+#include <poll.h>
+
 #include "lib/stringinfo.h"
 #include "libpq-fe.h"
 #include "miscadmin.h"
+#include "utils/timestamp.h"
 
 #include "pgbully.h"
 
@@ -39,6 +42,7 @@ typedef struct PgbConn
      * new connection, so an upgraded peer is picked up after a reconnect.
      */
     bool        legacy_heartbeat;
+    bool        busy;           /* a staged write's answer is still owed */
 } PgbConn;
 
 static PgbConn conn_cache[PGBULLY_MAX_NODES];
@@ -78,6 +82,7 @@ cache_slot(int32 node_id)
     conn_cache[conn_cache_n].node_id = node_id;
     conn_cache[conn_cache_n].conn = NULL;
     conn_cache[conn_cache_n].legacy_heartbeat = false;
+    conn_cache[conn_cache_n].busy = false;
     return &conn_cache[conn_cache_n++];
 }
 
@@ -94,6 +99,36 @@ get_conn(const PgbPeer *peer)
 
     if (slot == NULL)
         return NULL;
+
+    /*
+     * pgbully_stage_kv_write() stops waiting once a majority holds the row,
+     * leaving the slower peers' answers in flight.  Collect one that has
+     * arrived since; a connection still waiting on its answer cannot take a
+     * new query, so it is dropped and opened afresh.
+     */
+    if (slot->conn != NULL && slot->busy)
+    {
+        if (PQconsumeInput(slot->conn))
+        {
+            while (!PQisBusy(slot->conn))
+            {
+                PGresult   *res = PQgetResult(slot->conn);
+
+                if (res == NULL)
+                {
+                    slot->busy = false;
+                    break;
+                }
+                PQclear(res);
+            }
+        }
+        if (slot->busy)
+        {
+            PQfinish(slot->conn);
+            slot->conn = NULL;
+            slot->busy = false;
+        }
+    }
 
     if (slot->conn != NULL)
     {
@@ -505,4 +540,246 @@ pgbully_fetch_log_since(const PgbPeer *peer, int64 from_index,
 
     *result_out = res;
     return PGB_RPC_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Holding a write on a majority
+ *
+ * kv_put() and kv_delete() hold the row on the peers -- pending, invisible
+ * to reads -- before they return, and count who holds it.  The calls go out
+ * to every peer at once, so the wait is bounded by the deadline rather than
+ * by the number of peers.  A peer whose call fails is tried again until the
+ * deadline: one that is restarting may still come back in time.
+ * ------------------------------------------------------------------------- */
+
+#define STAGE_RETRY_MS  100
+
+typedef struct StageCall
+{
+    PgbConn    *slot;
+    bool        inflight;
+    bool        done;
+    TimestampTz retry_at;
+} StageCall;
+
+static void
+stage_drop(StageCall *c)
+{
+    if (c->slot && c->slot->conn)
+        PQfinish(c->slot->conn);
+    if (c->slot)
+    {
+        c->slot->conn = NULL;
+        c->slot->busy = false;
+    }
+    c->inflight = false;
+}
+
+int
+pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
+                       const char *key, const char *value, bool deleted,
+                       int64 version, int64 term, TimestampTz deadline,
+                       int want, bool *sent, bool *held, int64 *higher_term)
+{
+    StageCall   calls[PGBULLY_MAX_NODES];
+    char        v[24];
+    char        t[24];
+    const char *params[5];
+    int         nheld = 0;
+    int         i;
+
+    snprintf(v, sizeof(v), INT64_FORMAT, version);
+    snprintf(t, sizeof(t), INT64_FORMAT, term);
+    params[0] = key;
+    params[1] = value;
+    params[2] = deleted ? "t" : "f";
+    params[3] = v;
+    params[4] = t;
+
+    *higher_term = 0;
+    memset(calls, 0, sizeof(calls));
+    for (i = 0; i < npeers; i++)
+    {
+        sent[i] = false;
+        held[i] = false;
+    }
+
+    if (want <= 0)
+        return 0;
+
+    PG_TRY();
+    {
+        for (;;)
+        {
+            TimestampTz now = GetCurrentTimestamp();
+            TimestampTz wake = deadline;
+            struct pollfd fds[PGBULLY_MAX_NODES];
+            int         map[PGBULLY_MAX_NODES];
+            int         nfds = 0;
+            int         pending = 0;
+            long        wait_ms;
+
+            /* Send to every peer that is due a (re)try. */
+            for (i = 0; i < npeers && now < deadline; i++)
+            {
+                StageCall  *c = &calls[i];
+                PGconn     *conn;
+
+                if (c->done || c->inflight || c->retry_at > now)
+                    continue;
+
+                conn = get_conn(&peers[i]);
+                c->slot = cache_slot(peers[i].node_id);
+                if (conn != NULL &&
+                    PQsendQueryParams(conn,
+                                      "SELECT pgbully.rpc_kv_stage($1, $2, $3, $4, $5)",
+                                      5, NULL, params, NULL, NULL, 0))
+                {
+                    c->inflight = true;
+                    c->slot->busy = true;
+                    sent[i] = true;
+                }
+                else
+                {
+                    if (conn != NULL)
+                        stage_drop(c);
+                    c->retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                                              STAGE_RETRY_MS);
+                }
+                now = GetCurrentTimestamp();
+            }
+
+            if (nheld >= want || *higher_term > 0 || now >= deadline)
+                break;
+
+            for (i = 0; i < npeers; i++)
+            {
+                StageCall  *c = &calls[i];
+
+                if (c->done)
+                    continue;
+                pending++;
+                if (c->inflight)
+                {
+                    fds[nfds].fd = PQsocket(c->slot->conn);
+                    fds[nfds].events = POLLIN;
+                    fds[nfds].revents = 0;
+                    map[nfds++] = i;
+                }
+                else if (c->retry_at < wake)
+                    wake = c->retry_at;
+            }
+            if (pending == 0)
+                break;
+
+            wait_ms = (long) ((wake - now) / 1000);
+            if (wait_ms > STAGE_RETRY_MS)
+                wait_ms = STAGE_RETRY_MS;
+            if (wait_ms < 1)
+                wait_ms = 1;
+
+            (void) poll(fds, nfds, (int) wait_ms);
+            CHECK_FOR_INTERRUPTS();
+
+            for (i = 0; i < nfds; i++)
+            {
+                StageCall  *c = &calls[map[i]];
+                PGconn     *conn = c->slot->conn;
+                bool        failed = false;
+                bool        answered = false;
+                bool        ok = false;
+                int64       peer_term = 0;
+
+                if (!PQconsumeInput(conn))
+                {
+                    stage_drop(c);
+                    c->retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                                              STAGE_RETRY_MS);
+                    continue;
+                }
+
+                while (!PQisBusy(conn))
+                {
+                    PGresult   *res = PQgetResult(conn);
+
+                    if (res == NULL)
+                    {
+                        c->inflight = false;
+                        c->slot->busy = false;
+                        break;
+                    }
+                    if (PQresultStatus(res) == PGRES_TUPLES_OK &&
+                        PQntuples(res) == 1)
+                    {
+                        answered = true;
+                        if (!PQgetisnull(res, 0, 0))
+                        {
+                            ok = true;
+                            peer_term = strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+                        }
+                    }
+                    else
+                        failed = true;
+                    PQclear(res);
+                }
+
+                if (c->inflight)
+                    continue;       /* the rest of the answer is still due */
+
+                if (failed || !answered)
+                {
+                    if (PQstatus(conn) != CONNECTION_OK)
+                        stage_drop(c);
+                    c->retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                                              STAGE_RETRY_MS);
+                    continue;
+                }
+
+                /* A NULL answer is a refusal that retrying will not change. */
+                c->done = true;
+                if (!ok)
+                    continue;
+                if (peer_term > term)
+                {
+                    if (peer_term > *higher_term)
+                        *higher_term = peer_term;
+                    continue;
+                }
+                held[map[i]] = true;
+                nheld++;
+            }
+        }
+    }
+    PG_CATCH();
+    {
+        /* Do not leave a connection waiting on an answer nobody will read. */
+        for (i = 0; i < npeers; i++)
+        {
+            if (calls[i].inflight)
+                stage_drop(&calls[i]);
+        }
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+
+    /* Answers still in flight are collected by get_conn() on next use. */
+    return nheld;
+}
+
+/*
+ * Tell a peer to drop a write it holds pending: the leader's transaction
+ * rolled it back.
+ */
+PgbRpcResult
+pgbully_send_kv_discard(const PgbPeer *peer, const char *key, int64 version)
+{
+    char        v[24];
+    const char *params[2];
+
+    snprintf(v, sizeof(v), INT64_FORMAT, version);
+    params[0] = key;
+    params[1] = v;
+
+    return call_scalar(peer, "SELECT pgbully.rpc_kv_discard($1, $2)",
+                       2, params, NULL, 0);
 }

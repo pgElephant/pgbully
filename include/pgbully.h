@@ -116,6 +116,15 @@ typedef struct PgbCommand
     char            key[PGBULLY_CMD_KEY_LEN];          /* key/value only */
     char            client_id[PGBULLY_CMD_CLIENT_LEN];
     char            error[PGBULLY_CMD_ERROR_LEN];
+
+    /*
+     * Key/value writes only: the version the write took, how many nodes
+     * (the leader included) hold it, and how many make a majority.  0 when
+     * not known or not applicable.
+     */
+    int64           version;
+    int32           acked;
+    int32           needed;
 } PgbCommand;
 
 /*
@@ -222,6 +231,7 @@ extern int      pgbully_heartbeat_interval_ms;
 extern int      pgbully_election_timeout_ms;
 extern int      pgbully_connect_timeout_ms;
 extern bool     pgbully_enabled;
+extern int      pgbully_kv_write_timeout_ms;
 
 /* ---- global shared state pointer (defined in shmem.c) ---- */
 extern PgbShared *PgbCtl;
@@ -288,6 +298,23 @@ extern PgbRpcResult pgbully_fetch_log_since(const PgbPeer *peer,
                                             int64 from_index,
                                             void **result_out);
 
+/*
+ * Hold a key/value write on the peers, pending, without making it visible,
+ * and wait until want of them hold it, one of them reports a newer term, or
+ * the deadline passes.  sent[i] is set for every peer the row was sent to,
+ * held[i] for every peer that confirmed holding it, and *higher_term to the
+ * highest term above ours that a peer reported (0 if none).  Returns the
+ * number of peers that hold it.
+ */
+extern int  pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
+                                   const char *key, const char *value,
+                                   bool deleted, int64 version, int64 term,
+                                   TimestampTz deadline, int want,
+                                   bool *sent, bool *held,
+                                   int64 *higher_term);
+extern PgbRpcResult pgbully_send_kv_discard(const PgbPeer *peer,
+                                            const char *key, int64 version);
+
 /* ---- kv.c ---- */
 
 /*
@@ -305,6 +332,9 @@ extern int64 pgbully_command_begin(PgbCmdType type, int32 node_id,
 extern void pgbully_command_finish(int64 id, PgbCmdStatus status,
                                    const char *error);
 extern void pgbully_command_fail_from_error(int64 id, MemoryContext cxt);
+extern void pgbully_command_report(int64 id, PgbCmdStatus status,
+                                   const char *message, int64 version,
+                                   int32 acked, int32 needed);
 
 /* ---- worker.c ---- */
 extern void pgbully_register_worker(void);

@@ -30,6 +30,7 @@ int     pgbully_heartbeat_interval_ms = 1000;
 int     pgbully_election_timeout_ms = 5000;
 int     pgbully_connect_timeout_ms = 2000;
 bool    pgbully_enabled = true;
+int     pgbully_kv_write_timeout_ms = 5000;
 
 /*
  * Trim leading and trailing ASCII whitespace in place, returning a pointer
@@ -280,6 +281,17 @@ pgbully_define_gucs(void)
                              true,
                              PGC_SIGHUP, 0,
                              NULL, NULL, NULL);
+
+    DefineCustomIntVariable("pgbully.kv_write_timeout",
+                            "Milliseconds kv_put() and kv_delete() wait for a "
+                            "majority of the nodes to hold a write.",
+                            "When no majority confirms within this time the "
+                            "call returns NULL: the write may still be applied. "
+                            "0 does not wait for the peers at all.",
+                            &pgbully_kv_write_timeout_ms,
+                            5000, 0, 3600000,
+                            PGC_USERSET, GUC_UNIT_MS,
+                            NULL, NULL, NULL);
 
     MarkGUCPrefixReserved("pgbully");
 }

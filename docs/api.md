@@ -147,6 +147,8 @@ directly**. They are revoked from `PUBLIC` on install.
 | `pgbully.rpc_coordinator` | `(leader_id integer, term bigint)` | `bigint` | leader announcement → our (possibly updated) term |
 | `pgbully.rpc_heartbeat` | `(leader_id integer, term bigint, kv_version bigint, log_index bigint)` | `bigint` | leader heartbeat → our (possibly updated) term |
 | `pgbully.rpc_kv_apply` | `(key text, value text, deleted boolean, version bigint, term bigint)` | `bigint` | one replicated key/value row → our store version |
+| `pgbully.rpc_kv_stage` | `(key text, value text, deleted boolean, version bigint, term bigint)` | `bigint` | hold an uncommitted write, invisible, until the leader commits or discards it → our term, or `NULL` if the row predates a reset here |
+| `pgbully.rpc_kv_discard` | `(key text, version bigint)` | `boolean` | the leader rolled back a held write → whether it was here |
 | `pgbully.rpc_kv_since` | `(from_version bigint)` | `setof record` | rows applied after `from_version`, for a peer catching up; a `kv_reset()` made since then comes first, as a row with an empty key |
 | `pgbully.rpc_log_apply` | `(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint)` | `bigint` | one log entry → our last index, or `NULL` if refused as coming from an older term |
 | `pgbully.rpc_log_since` | `(from_index bigint)` | `setof record` | entries after `from_index`, for a peer catching up or a new leader filling its log |
@@ -181,6 +183,8 @@ GRANT EXECUTE ON FUNCTION pgbully.rpc_election(integer)            TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_coordinator(integer, bigint) TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_heartbeat(integer, bigint, bigint, bigint) TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_kv_apply(text, text, boolean, bigint, bigint) TO repl;
+GRANT EXECUTE ON FUNCTION pgbully.rpc_kv_stage(text, text, boolean, bigint, bigint) TO repl;
+GRANT EXECUTE ON FUNCTION pgbully.rpc_kv_discard(text, bigint)     TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_kv_since(bigint)             TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint) TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_log_since(bigint)            TO repl;

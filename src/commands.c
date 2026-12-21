@@ -139,6 +139,37 @@ pgbully_command_finish(int64 id, PgbCmdStatus status, const char *error)
 }
 
 /*
+ * Record the state of a key/value write: its status, a message (NULL clears
+ * it), the version it took, how many nodes hold it and how many make a
+ * majority.  Does nothing if the slot has since been reused.  Safe to call
+ * from a transaction callback.
+ */
+void
+pgbully_command_report(int64 id, PgbCmdStatus status, const char *message,
+                       int64 version, int32 acked, int32 needed)
+{
+    PgbCommand *cmd;
+
+    if (id <= 0)
+        return;
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    cmd = command_slot(id);
+    if (cmd->id == id)
+    {
+        cmd->status = status;
+        if (message != NULL)
+            strlcpy(cmd->error, message, sizeof(cmd->error));
+        else
+            cmd->error[0] = '\0';
+        cmd->version = version;
+        cmd->acked = acked;
+        cmd->needed = needed;
+    }
+    LWLockRelease(PgbCtl->lock);
+}
+
+/*
  * Mark a command failed with the message of the error being handled.  Call
  * from a PG_CATCH() block, passing the memory context that was current
  * before PG_TRY(); the caller re-throws afterwards.
@@ -168,10 +199,12 @@ require_shmem(void)
 /*
  * pgbully.get_command_status() -> set of
  *   (command_id, command_type, status, queued, node_id, key, client_id,
- *    error_message)
+ *    error_message, version, acked, needed)
  *
  * The most recent commands on this node, oldest first.  queued is true while
- * a command is still pending.
+ * a command is still pending.  version, acked and needed describe a
+ * key/value write: the version it took, the nodes holding it -- the leader
+ * included -- and the number that makes a majority.
  */
 Datum
 pgbully_get_command_status(PG_FUNCTION_ARGS)
@@ -200,8 +233,8 @@ pgbully_get_command_status(PG_FUNCTION_ARGS)
     for (id = first; id <= last; id++)
     {
         PgbCommand *cmd = &snap[(id - 1) % PGBULLY_MAX_COMMANDS];
-        Datum       values[8];
-        bool        nulls[8];
+        Datum       values[11];
+        bool        nulls[11];
 
         if (cmd->id != id)
             continue;
@@ -228,6 +261,15 @@ pgbully_get_command_status(PG_FUNCTION_ARGS)
             values[7] = CStringGetTextDatum(cmd->error);
         else
             nulls[7] = true;
+
+        if (cmd->needed > 0)
+        {
+            values[8] = Int64GetDatum(cmd->version);
+            values[9] = Int32GetDatum(cmd->acked);
+            values[10] = Int32GetDatum(cmd->needed);
+        }
+        else
+            nulls[8] = nulls[9] = nulls[10] = true;
 
         tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
     }

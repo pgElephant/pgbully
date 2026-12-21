@@ -17,7 +17,7 @@ use warnings;
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
-use Time::HiRes qw(usleep);
+use Time::HiRes qw(usleep time);
 
 my @nodes;
 my @ports;
@@ -36,23 +36,27 @@ sub wait_for
     return 0;
 }
 
-my $apply_sig = 'pgbully.rpc_kv_apply(text, text, boolean, bigint, bigint)';
+# Make every call of one RPC on $node fail until rpc_resume(), by renaming
+# the function the caller asks for.
+sub rpc_block
+{
+    my ($node, $fn, $args) = @_;
+    $node->safe_psql('postgres',
+        "ALTER FUNCTION pgbully.$fn($args) RENAME TO ${fn}_off");
+}
+
+sub rpc_resume
+{
+    my ($node, $fn, $args) = @_;
+    $node->safe_psql('postgres',
+        "ALTER FUNCTION pgbully.${fn}_off($args) RENAME TO $fn");
+}
+
+my $row_args = 'text, text, boolean, bigint, bigint';
 
 # Make every push to $node fail until push_resume().
-sub push_block
-{
-    my ($node) = @_;
-    $node->safe_psql('postgres',
-        "ALTER FUNCTION $apply_sig RENAME TO rpc_kv_apply_off");
-}
-
-sub push_resume
-{
-    my ($node) = @_;
-    $node->safe_psql('postgres',
-        'ALTER FUNCTION pgbully.rpc_kv_apply_off(text, text, boolean, bigint, bigint)'
-      . ' RENAME TO rpc_kv_apply');
-}
+sub push_block  { rpc_block($_[0], 'rpc_kv_apply', $row_args); }
+sub push_resume { rpc_resume($_[0], 'rpc_kv_apply', $row_args); }
 
 # Rows on $node, as key=value pairs in key order, tombstones left out.
 sub rows_of
@@ -300,6 +304,157 @@ is($n1->safe_psql('postgres',
     'snapshot_status counts the live keys');
 is($n1->safe_psql('postgres', 'SELECT count(*) FROM pgbully.watch_status'),
     '0', 'watch_status is empty');
+
+# ---------------------------------------------------------------------------
+# 9. kv_put() and kv_delete() report whether a majority holds the write
+# ---------------------------------------------------------------------------
+
+# The outcome recorded for the latest command on $key, on the leader.
+sub outcome_of
+{
+    my ($key) = @_;
+    return $n2->safe_psql('postgres', qq{
+        SELECT status || '|' || coalesce(acked::text, '') || '|'
+               || coalesce(needed::text, '') || '|' || coalesce(error_message, '')
+        FROM pgbully.get_command_status()
+        WHERE key = '$key' ORDER BY command_id DESC LIMIT 1});
+}
+
+sub held
+{
+    my ($key) = @_;
+    return $n1->safe_psql('postgres',
+        "SELECT count(*) FROM pgbully.kv_pending WHERE key = '$key'");
+}
+
+is($n2->safe_psql('postgres', "SELECT pgbully.kv_put('maj', '1')"),
+    't', 'kv_put() returns true once a majority holds the write');
+is(outcome_of('maj'), 'applied|2|2|',
+    'and command_status shows it applied on both nodes');
+is(pushed('maj'), '1', 'the follower has it');
+is(held('maj'), '0', 'and holds nothing pending for it');
+is($n2->safe_psql('postgres', "SELECT pgbully.kv_delete('maj')"),
+    't', 'kv_delete() returns true the same way');
+is($n2->safe_psql('postgres',
+        "SELECT coalesce(pgbully.kv_delete('maj')::text, 'null')"),
+    'false', 'and false for a key that is not there');
+
+# A held row is invisible until the leader commits.
+$bg = $n2->background_psql('postgres');
+$bg->query_safe("BEGIN");
+is($bg->query_safe("SELECT pgbully.kv_put('held', 'x')"), 't',
+    'a write in an open transaction is confirmed');
+is(held('held'), '1', 'the follower holds it pending');
+is($n1->safe_psql('postgres', "SELECT coalesce(pgbully.kv_get('held'), 'absent')"),
+    'absent', 'but kv_get() does not see it');
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_exists('held')"),
+    'f', 'nor kv_exists()');
+unlike($n1->safe_psql('postgres', 'SELECT pgbully.kv_list_keys()'),
+    qr/"held"/, 'nor kv_list_keys()');
+is($n1->safe_psql('postgres', $hash_sql), $n2->safe_psql('postgres', $hash_sql),
+    'nor endpoint_hashkv');
+like(outcome_of('held'), qr/^proposed\|2\|2\|$/,
+    'command_status shows it proposed until the commit');
+$bg->query_safe("COMMIT");
+is(pushed('held'), '1', 'the commit makes it visible on the follower');
+is(held('held'), '0', 'and settles the pending row');
+is(outcome_of('held'), 'applied|2|2|', 'command_status shows it applied');
+
+# A rolled-back write is discarded and never becomes visible.
+$bg->query_safe("BEGIN");
+$bg->query_safe("SELECT pgbully.kv_put('rolled', 'x')");
+is(held('rolled'), '1', 'a write that will be rolled back is held');
+$bg->query_safe("ROLLBACK");
+is(held('rolled'), '0', 'the rollback discards it on the follower');
+is(pushed('rolled'), '0', 'and it never became visible there');
+like(outcome_of('rolled'), qr/^failed\|.*rolled back$/,
+    'command_status shows it failed');
+
+$bg->query_safe("BEGIN");
+$bg->query_safe("SAVEPOINT a");
+$bg->query_safe("SELECT pgbully.kv_put('rolled2', 'x')");
+$bg->query_safe("ROLLBACK TO a");
+$bg->query_safe("COMMIT");
+is(held('rolled2'), '0', 'a write rolled back to a savepoint is discarded');
+is(pushed('rolled2'), '0', 'and never becomes visible either');
+like(outcome_of('rolled2'), qr/^failed\|.*savepoint$/,
+    'command_status shows it failed');
+
+# With the follower unable to hold the row, two nodes have no majority.
+rpc_block($n1, 'rpc_kv_stage', $row_args);
+my $t0 = time();
+is($n2->safe_psql('postgres', q{
+        SET pgbully.kv_write_timeout = '1s';
+        SELECT coalesce(pgbully.kv_put('nomaj', 'x')::text, 'null')}),
+    'null', 'kv_put() returns NULL when no majority confirms in time');
+my $took = time() - $t0;
+cmp_ok($took, '>=', 0.9, 'after waiting for the timeout');
+cmp_ok($took, '<', 4, 'and not much longer');
+is(pushed('nomaj'), '1', 'the write still commits and is pushed');
+like(outcome_of('nomaj'), qr/^applied\|2\|2\|$/,
+    'command_status shows the commit applied it on both nodes');
+
+$bg->query_safe("BEGIN");
+$bg->query_safe("SET LOCAL pgbully.kv_write_timeout = '300ms'");
+is($bg->query_safe("SELECT coalesce(pgbully.kv_delete('nomaj')::text, 'null')"),
+    'null', 'kv_delete() returns NULL the same way');
+like(outcome_of('nomaj'), qr/^proposed\|1\|2\|not confirmed by a majority/,
+    'command_status shows it proposed and unconfirmed, held on one node');
+$bg->query_safe("ROLLBACK");
+like(outcome_of('nomaj'), qr/^failed\|/, 'and failed once rolled back');
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('nomaj')"),
+    'x', 'the follower never saw the rolled-back delete');
+rpc_resume($n1, 'rpc_kv_stage', $row_args);
+
+# A peer at a newer term rejects the write: kv_put() returns false and
+# nothing is written.  A stand-in for rpc_kv_stage() plays that peer.
+rpc_block($n1, 'rpc_kv_stage', $row_args);
+$n1->safe_psql('postgres', qq{
+    CREATE FUNCTION pgbully.rpc_kv_stage($row_args) RETURNS bigint
+        LANGUAGE sql AS 'SELECT 999999::bigint'});
+is($n2->safe_psql('postgres',
+        "SELECT coalesce(pgbully.kv_put('rejected', 'x')::text, 'null')"),
+    'false', 'kv_put() returns false when a peer is at a newer term');
+is($n2->safe_psql('postgres',
+        "SELECT count(*) FROM pgbully.kv WHERE key = 'rejected'"),
+    '0', 'and the leader keeps nothing of the write');
+like(outcome_of('rejected'), qr/^failed\|.*\|rejected: a peer is at term 999999/,
+    'command_status shows it rejected');
+$n1->safe_psql('postgres',
+    "DROP FUNCTION pgbully.rpc_kv_stage($row_args)");
+rpc_resume($n1, 'rpc_kv_stage', $row_args);
+
+# The commit's push is lost: the follower keeps the row pending, invisible,
+# and makes it visible from the leader's table when it catches up.
+push_block($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('lostc', 'x')");
+like(outcome_of('lostc'), qr/^proposed\|1\|2\|committed on the leader/,
+    'command_status shows a commit the follower did not hear of');
+is(held('lostc'), '1', 'the follower still holds the row pending');
+is(pushed('lostc'), '0', 'and does not show it');
+push_resume($n1);
+$n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('lostc')"),
+    'x', 'catching up makes it visible');
+is(held('lostc'), '0', 'and settles the pending row');
+
+# The rollback's discard is lost: catching up drops the row once it can no
+# longer belong to a transaction still open on the leader.
+rpc_block($n1, 'rpc_kv_discard', 'text, bigint');
+$n2->safe_psql('postgres',
+    "BEGIN; SELECT pgbully.kv_put('lostd', 'x'); ROLLBACK;");
+is(held('lostd'), '1', 'a lost discard leaves the row pending');
+rpc_resume($n1, 'rpc_kv_discard', 'text, bigint');
+$n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
+is(held('lostd'), '1', 'catching up keeps it while it may still commit');
+$n1->safe_psql('postgres', q{
+    SET pgbully.kv_write_timeout = '100ms';
+    SELECT pg_sleep(0.3);
+    SELECT pgbully.kv_sync()});
+is(held('lostd'), '0', 'and drops it once it is older than the timeout');
+is(pushed('lostd'), '0', 'without ever making it visible');
+is(rows_of($n1), rows_of($n2), 'both nodes hold the same rows');
+$bg->quit;
 
 $_->stop('immediate') for @nodes;
 
