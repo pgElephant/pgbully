@@ -139,8 +139,15 @@ require_leader(const char *what)
 }
 
 /*
- * The highest version stored in the table.  Used once per backend to seed the
- * shared counter after a restart, since the worker cannot read the table.
+ * The highest version this node has issued or applied.  Used once per backend
+ * to seed the shared counter after a restart, since the worker cannot read
+ * the tables.
+ *
+ * The rows alone are not enough: kv_reset() empties the table and
+ * kv_compact() drops tombstones, so max(version) can be far below the version
+ * the cluster has reached.  Seeding from it would hand out version numbers
+ * the followers already hold, and they would ignore every new write.
+ * pgbully.kv_state keeps the high-water mark across both.
  */
 static int64
 max_stored_version(void)
@@ -148,7 +155,10 @@ max_stored_version(void)
     int64       v = 0;
     int         rc;
 
-    rc = SPI_execute("SELECT coalesce(max(version), 0) FROM pgbully.kv", true, 1);
+    rc = SPI_execute("SELECT greatest("
+                     " (SELECT coalesce(max(version), 0) FROM pgbully.kv),"
+                     " (SELECT coalesce(max(high_water), 0) FROM pgbully.kv_state))",
+                     true, 1);
     if (rc == SPI_OK_SELECT && SPI_processed == 1)
     {
         bool        isnull;
@@ -225,6 +235,25 @@ note_applied(int64 v)
 }
 
 /*
+ * Raise the persisted high-water mark to at least v.  Caller must be inside
+ * SPI.
+ */
+static void
+raise_high_water(int64 v)
+{
+    Oid         types[1] = {INT8OID};
+    Datum       values[1];
+
+    values[0] = Int64GetDatum(v);
+    SPI_execute_with_args(
+        "INSERT INTO pgbully.kv_state AS s (high_water) VALUES ($1)"
+        " ON CONFLICT (id) DO UPDATE"
+        "    SET high_water = greatest(s.high_water, excluded.high_water)"
+        "  WHERE excluded.high_water > s.high_water",
+        1, types, values, NULL, false, 0);
+}
+
+/*
  * Write one row into pgbully.kv, keeping the newer version when a row is
  * already there.  Caller must be inside SPI.  Returns true if the row landed.
  */
@@ -266,7 +295,12 @@ store_row(const char *key, const char *value, bool deleted,
                 (errcode(ERRCODE_INTERNAL_ERROR),
                  errmsg("pgbully: could not store key \"%s\"", key)));
 
-    return SPI_processed > 0;
+    if (SPI_processed > 0)
+    {
+        raise_high_water(version);
+        return true;
+    }
+    return false;
 }
 
 /*
@@ -748,8 +782,10 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
     PG_TRY();
     {
         SPI_connect();
-        ensure_seeded();
+        /* A new version, so followers see a change and never a rewind. */
+        version = next_version();
         SPI_execute("DELETE FROM pgbully.kv", false, 0);
+        raise_high_water(version);
         SPI_finish();
     }
     PG_CATCH();
@@ -760,9 +796,6 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
     PG_END_TRY();
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
-    PgbCtl->kv_version++;       /* so followers see a change, never a rewind */
-    PgbCtl->kv_seeded = true;
-    version = PgbCtl->kv_version;
     term = PgbCtl->term;
     npeers = PgbCtl->npeers;
     my_id = PgbCtl->my_node_id;
@@ -1161,6 +1194,7 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
     if (key[0] == '\0' && deleted)
     {
         SPI_execute("DELETE FROM pgbully.kv", false, 0);
+        raise_high_water(version);
         SPI_finish();
 
         /*

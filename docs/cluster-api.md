@@ -342,6 +342,11 @@ peer adopts the leader's version rather than keeping its own. Without that, a
 node holding a higher version would decide the leader was behind and push the
 emptied rows straight back.
 
+The reset is durable. Every node records the highest version it has issued or
+applied in the one-row table `pgbully.kv_state`, so a node restarted after a
+reset picks up its version counter where it left off instead of starting again
+from the (now empty) store.
+
 ### `pgbully.kv_put_local(key text, value text) → boolean`
 
 Change this node's copy of a key without involving the leader or any peer —

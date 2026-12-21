@@ -461,6 +461,17 @@ CREATE INDEX kv_version_idx ON pgbully.kv (version);
 
 SELECT pg_catalog.pg_extension_config_dump('pgbully.kv', '');
 
+-- Replication state that must outlive the rows: the highest version this node
+-- has issued or applied.  kv_reset() and kv_compact() remove rows, and without
+-- this a restart would seed the version counter from what is left and reuse
+-- numbers the followers already hold.  One row at most.
+CREATE TABLE pgbully.kv_state (
+    id          boolean     PRIMARY KEY DEFAULT true CHECK (id),
+    high_water  bigint      NOT NULL DEFAULT 0
+);
+
+SELECT pg_catalog.pg_extension_config_dump('pgbully.kv_state', '');
+
 COMMENT ON TABLE pgbully.kv IS
     'Replicated key/value rows. Tombstones (deleted = true) are kept so that '
     'deletions replicate; pgbully.kv_compact() clears them.';
@@ -573,6 +584,7 @@ FROM pgbully.kv_get_stats() s;
 -- ---------------------------------------------------------------------------
 
 GRANT SELECT ON pgbully.kv TO PUBLIC;
+GRANT SELECT ON pgbully.kv_state TO PUBLIC;
 GRANT SELECT ON pgbully.kv_store_status TO PUBLIC;
 GRANT SELECT ON pgbully.kv_status TO PUBLIC;
 

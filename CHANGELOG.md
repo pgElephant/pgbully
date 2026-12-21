@@ -14,6 +14,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- `kv_reset()` no longer lets a restarted leader reissue versions it had
+  already used; a new `pgbully.kv_state` table keeps the highest version seen
+  (#23).
 - The first key/value read on a lagging follower now sees the rows it just
   pulled from the leader; it used to answer from before the catch-up (#26).
 - A follower that is behind no longer fails key/value reads in a read-only

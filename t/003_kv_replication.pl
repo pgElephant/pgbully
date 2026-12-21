@@ -138,6 +138,40 @@ usleep(600_000);
 like($n1->safe_psql('postgres', 'SELECT pgbully.kv_list_keys()'),
     qr/"ro3"/, 'and the first kv_list_keys()');
 
+# ---------------------------------------------------------------------------
+# 3. A reset followed by a leader restart does not rewind the version
+# ---------------------------------------------------------------------------
+$n2->safe_psql('postgres', 'SELECT pgbully.kv_reset()');
+my $before = $n2->safe_psql('postgres',
+    'SELECT last_applied_index FROM pgbully.kv_get_stats()');
+cmp_ok($before, '>', 0, 'the reset leaves a non-zero version');
+
+$n2->restart;
+ok(wait_for($n2, 'SELECT pgbully.is_leader()', 't', 'after restart'),
+    'node 2 leads again after its restart');
+ok(wait_for($n1, 'SELECT pgbully.get_leader()', '2', 'after restart'),
+    'and node 1 follows it');
+
+# The term lives in shared memory, so the restarted leader comes back behind
+# its follower and has to win again before its pushes are accepted.
+my $agreed = 0;
+for (1 .. 100)
+{
+    my $t1 = $n1->safe_psql('postgres', 'SELECT pgbully.term()');
+    my $t2 = $n2->safe_psql('postgres', 'SELECT pgbully.term()');
+    my $l2 = $n2->safe_psql('postgres', 'SELECT pgbully.is_leader()');
+    if ($t1 eq $t2 && $l2 eq 't') { $agreed = 1; last; }
+    usleep(100_000);
+}
+ok($agreed, 'both nodes agree on the leader\'s term');
+
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('after', 'reset')");
+cmp_ok($n2->safe_psql('postgres',
+        "SELECT version FROM pgbully.kv WHERE key = 'after'"),
+    '>', $before, 'the first write after the restart takes a higher version');
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('after')"),
+    'reset', 'and reaches the follower');
+
 $_->stop('immediate') for @nodes;
 
 done_testing();
