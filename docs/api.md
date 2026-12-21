@@ -147,7 +147,7 @@ directly**. They are revoked from `PUBLIC` on install.
 | `pgbully.rpc_coordinator` | `(leader_id integer, term bigint)` | `bigint` | leader announcement → our (possibly updated) term |
 | `pgbully.rpc_heartbeat` | `(leader_id integer, term bigint, kv_version bigint)` | `bigint` | leader heartbeat → our (possibly updated) term |
 | `pgbully.rpc_kv_apply` | `(key text, value text, deleted boolean, version bigint, term bigint)` | `bigint` | one replicated key/value row → our store version |
-| `pgbully.rpc_kv_since` | `(from_version bigint)` | `setof record` | rows applied after `from_version`, for a peer catching up |
+| `pgbully.rpc_kv_since` | `(from_version bigint)` | `setof record` | rows applied after `from_version`, for a peer catching up; a `kv_reset()` made since then comes first, as a row with an empty key |
 
 The `bigint` returned by `rpc_coordinator` / `rpc_heartbeat` is the receiver's
 current term, which lets a leader detect that it has been superseded and step

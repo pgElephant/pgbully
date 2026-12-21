@@ -198,6 +198,40 @@ is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('hole2')"),
     'filled', 'and still pulls the push it lost before the restart');
 is(rows_of($n1), rows_of($n2), 'both nodes hold the same rows');
 
+# ---------------------------------------------------------------------------
+# 5. A missed kv_reset() is pulled like any other write
+# ---------------------------------------------------------------------------
+$n2->safe_psql('postgres',
+    "SELECT pgbully.kv_put('r' || g, 'x') FROM generate_series(1, 3) g");
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('r3')"),
+    'x', 'rows to reset reach the follower');
+push_block($n1);
+$n2->safe_psql('postgres', 'SELECT pgbully.kv_reset()');
+push_resume($n1);
+isnt(rows_of($n1), '', 'the follower missed the reset');
+usleep(600_000);
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_exists('r1')"),
+    'f', 'the next read pulls the reset');
+is(rows_of($n1), rows_of($n2), 'and the follower is empty like the leader');
+
+# ---------------------------------------------------------------------------
+# 6. A follower that missed a reset cannot push the dropped rows back
+# ---------------------------------------------------------------------------
+$n2->safe_psql('postgres',
+    "SELECT pgbully.kv_put('s' || g, 'x') FROM generate_series(1, 3) g");
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('s3')"),
+    'x', 'rows to reset reach the follower again');
+push_block($n1);
+$n2->safe_psql('postgres', 'SELECT pgbully.kv_reset()');
+push_resume($n1);
+$n2->restart;
+ok(wait_for($n2, 'SELECT pgbully.is_leader()', 't', 'leader back'),
+    'the leader is back after its restart');
+usleep(1_500_000);    # heartbeats, and the follower's offers, run meanwhile
+is(rows_of($n2), '', 'the restarted leader did not take the reset rows back');
+$n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
+is(rows_of($n1), '', 'and the follower drops them once it syncs');
+
 $_->stop('immediate') for @nodes;
 
 done_testing();

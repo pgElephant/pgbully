@@ -347,6 +347,13 @@ applied in the one-row table `pgbully.kv_state`, so a node restarted after a
 reset picks up its version counter where it left off instead of starting again
 from the (now empty) store.
 
+A reset is replicated like a write. It carries a version, and a peer that
+missed the push receives it when it next catches up: `rpc_kv_since()` sends
+it first, as a row with an empty key, so the peer drops its stale rows before
+taking newer ones. Every node remembers the version of the last reset it
+applied (`pgbully.kv_state.reset_version`) and refuses any row older than it,
+so a peer that has not caught up yet cannot push the dropped rows back.
+
 ### `pgbully.kv_put_local(key text, value text) → boolean`
 
 Change this node's copy of a key without involving the leader or any peer —

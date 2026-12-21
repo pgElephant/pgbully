@@ -150,29 +150,34 @@ require_leader(const char *what)
  * pgbully.kv_state keeps the high-water mark across both.
  */
 static int64
-max_stored_version(int64 *synced)
+max_stored_version(int64 *synced, int64 *reset)
 {
     int64       v = 0;
     int         rc;
 
     *synced = 0;
+    *reset = 0;
     rc = SPI_execute("SELECT greatest("
                      " (SELECT coalesce(max(version), 0) FROM pgbully.kv),"
                      " (SELECT coalesce(max(high_water), 0) FROM pgbully.kv_state)),"
-                     " (SELECT coalesce(max(synced), 0) FROM pgbully.kv_state)",
+                     " (SELECT coalesce(max(synced), 0) FROM pgbully.kv_state),"
+                     " (SELECT coalesce(max(reset_version), 0) FROM pgbully.kv_state)",
                      true, 1);
     if (rc == SPI_OK_SELECT && SPI_processed == 1)
     {
-        bool        isnull;
-        Datum       d = SPI_getbinval(SPI_tuptable->vals[0],
-                                      SPI_tuptable->tupdesc, 1, &isnull);
+        int64      *out[3] = {&v, synced, reset};
+        int         c;
 
-        if (!isnull)
-            v = DatumGetInt64(d);
-        d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2,
-                          &isnull);
-        if (!isnull)
-            *synced = DatumGetInt64(d);
+        for (c = 0; c < 3; c++)
+        {
+            bool        isnull;
+            Datum       d = SPI_getbinval(SPI_tuptable->vals[0],
+                                          SPI_tuptable->tupdesc, c + 1,
+                                          &isnull);
+
+            if (!isnull)
+                *out[c] = DatumGetInt64(d);
+        }
     }
     return v;
 }
@@ -191,6 +196,7 @@ ensure_seeded(void)
 {
     int64       seed;
     int64       synced;
+    int64       reset;
     bool        needed;
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
@@ -200,7 +206,7 @@ ensure_seeded(void)
     if (!needed)
         return;
 
-    seed = max_stored_version(&synced);
+    seed = max_stored_version(&synced, &reset);
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     if (!PgbCtl->kv_seeded)
@@ -209,6 +215,8 @@ ensure_seeded(void)
             PgbCtl->kv_version = seed;
         if (synced > PgbCtl->kv_synced)
             PgbCtl->kv_synced = synced;
+        if (reset > PgbCtl->kv_reset_version)
+            PgbCtl->kv_reset_version = reset;
         PgbCtl->kv_seeded = true;
     }
     LWLockRelease(PgbCtl->lock);
@@ -234,32 +242,80 @@ next_version(void)
 }
 
 /*
- * Persist the marks: raise the high-water mark to at least high and the
- * contiguous mark to at least synced.  Pass 0 to leave one alone.  Caller
- * must be inside SPI.
+ * Persist the marks: raise the high-water mark to at least high, the
+ * contiguous mark to at least synced and the last reset to at least reset.
+ * Pass 0 to leave one alone.  Caller must be inside SPI.
  */
 static void
-raise_marks(int64 high, int64 synced)
+raise_marks(int64 high, int64 synced, int64 reset)
 {
-    Oid         types[2] = {INT8OID, INT8OID};
-    Datum       values[2];
+    Oid         types[3] = {INT8OID, INT8OID, INT8OID};
+    Datum       values[3];
 
     values[0] = Int64GetDatum(high);
     values[1] = Int64GetDatum(synced);
+    values[2] = Int64GetDatum(reset);
     SPI_execute_with_args(
-        "INSERT INTO pgbully.kv_state AS s (high_water, synced) VALUES ($1, $2)"
+        "INSERT INTO pgbully.kv_state AS s (high_water, synced, reset_version)"
+        " VALUES ($1, $2, $3)"
         " ON CONFLICT (id) DO UPDATE"
         "    SET high_water = greatest(s.high_water, excluded.high_water),"
-        "        synced = greatest(s.synced, excluded.synced)"
+        "        synced = greatest(s.synced, excluded.synced),"
+        "        reset_version = greatest(s.reset_version, excluded.reset_version)"
         "  WHERE excluded.high_water > s.high_water"
-        "     OR excluded.synced > s.synced",
-        2, types, values, NULL, false, 0);
+        "     OR excluded.synced > s.synced"
+        "     OR excluded.reset_version > s.reset_version",
+        3, types, values, NULL, false, 0);
 }
 
 static void
 raise_high_water(int64 v)
 {
-    raise_marks(v, 0);
+    raise_marks(v, 0, 0);
+}
+
+/*
+ * Apply a kv_reset() at the given version: drop every row older than it and
+ * remember the reset, durably, so that no older row is ever let back in.
+ * Rows newer than the reset stay: they may have arrived first.
+ *
+ * The reset takes the leader's version rather than bumping our own.  It is
+ * the leader declaring a new baseline and has to win outright: a node left
+ * holding a higher version would otherwise decide the leader was behind and
+ * push the emptied rows straight back.  Caller must be inside SPI.
+ */
+static void
+apply_reset(int64 version)
+{
+    Oid         types[1] = {INT8OID};
+    Datum       values[1];
+
+    values[0] = Int64GetDatum(version);
+    SPI_execute_with_args("DELETE FROM pgbully.kv WHERE version < $1",
+                          1, types, values, NULL, false, 0);
+    raise_marks(version, version, version);
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    PgbCtl->kv_version = version;
+    PgbCtl->kv_synced = version;
+    if (version > PgbCtl->kv_reset_version)
+        PgbCtl->kv_reset_version = version;
+    if (version > PgbCtl->leader_kv_version || PgbCtl->state == PGB_LEADER)
+        PgbCtl->leader_kv_version = version;
+    PgbCtl->kv_seeded = true;
+    LWLockRelease(PgbCtl->lock);
+}
+
+/* True if a row at this version predates a reset this node has applied. */
+static bool
+before_reset(int64 version)
+{
+    bool        stale;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    stale = version <= PgbCtl->kv_reset_version;
+    LWLockRelease(PgbCtl->lock);
+    return stale;
 }
 
 /*
@@ -286,7 +342,7 @@ note_applied(int64 v, bool contiguous)
     LWLockRelease(PgbCtl->lock);
 
     if (synced > 0)
-        raise_marks(0, synced);
+        raise_marks(0, synced, 0);
 }
 
 /*
@@ -430,7 +486,14 @@ catch_up(void)
         bool        deleted = (PQgetvalue(res, i, 2)[0] == 't');
         int64       version = strtoll(PQgetvalue(res, i, 3), NULL, 10);
 
-        store_row(key, value, deleted, version, 0);
+        /* The leader sends a reset it made since `from` first, as a marker. */
+        if (key[0] == '\0' && deleted)
+        {
+            if (!before_reset(version))
+                apply_reset(version);
+        }
+        else if (!before_reset(version))
+            store_row(key, value, deleted, version, 0);
         if (version > highest)
             highest = version;
     }
@@ -525,6 +588,10 @@ pgbully_kv_offer_to_leader(int32 leader_id, int64 leader_version)
             1, types, args, NULL, true, 0);
     }
 
+    /*
+     * The leader drops anything that predates a reset it made, so offering a
+     * row it reset away is wasted but harmless; see rpc_kv_apply().
+     */
     if (rc == SPI_OK_SELECT && SPI_processed > 0)
     {
         uint64      n = SPI_processed;
@@ -826,8 +893,7 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
         SPI_connect();
         /* A new version, so followers see a change and never a rewind. */
         version = next_version();
-        SPI_execute("DELETE FROM pgbully.kv", false, 0);
-        raise_marks(version, version);
+        apply_reset(version);
         SPI_finish();
     }
     PG_CATCH();
@@ -1232,32 +1298,29 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
     SPI_connect();
     ensure_seeded();
 
-    /* The empty key is kv_reset()'s "drop everything" marker. */
-    if (key[0] == '\0' && deleted)
+    /*
+     * A row at or below the last reset is from before it: a peer that missed
+     * the reset offering back what the reset dropped.  Taking it would undo
+     * the reset.
+     */
+    if (before_reset(version))
     {
-        SPI_execute("DELETE FROM pgbully.kv", false, 0);
-        raise_marks(version, version);
         SPI_finish();
-
-        /*
-         * Take the leader's version rather than bumping our own.  A reset is
-         * the leader declaring a new baseline, and it has to win outright: a
-         * node left holding a higher version would otherwise decide the
-         * leader was behind and push the emptied rows straight back.
-         */
         LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
-        PgbCtl->kv_version = version;
-        PgbCtl->kv_synced = version;
-        PgbCtl->leader_kv_version = version;
-        PgbCtl->kv_seeded = true;
+        PgbCtl->repl_rejected++;
         now_at = PgbCtl->kv_version;
         LWLockRelease(PgbCtl->lock);
-
         PG_RETURN_INT64(now_at);
     }
 
-    store_row(key, value, deleted, version, term);
-    note_applied(version, false);
+    /* The empty key is kv_reset()'s "drop everything" marker. */
+    if (key[0] == '\0' && deleted)
+        apply_reset(version);
+    else
+    {
+        store_row(key, value, deleted, version, term);
+        note_applied(version, false);
+    }
     SPI_finish();
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
@@ -1291,9 +1354,18 @@ pgbully_rpc_kv_since(PG_FUNCTION_ARGS)
 
     SPI_connect();
     ensure_seeded();
+    /*
+     * A reset made since `from` goes first, as the same empty-key marker a
+     * live push carries, so a peer that missed it drops its stale rows before
+     * taking the newer ones.  Every row still here is newer than the reset.
+     */
     rc = SPI_execute_with_args(
+        "SELECT '', NULL::text, true, reset_version FROM pgbully.kv_state"
+        " WHERE reset_version > $1"
+        " UNION ALL "
         "SELECT key, value, deleted, version FROM pgbully.kv"
-        " WHERE version > $1 ORDER BY version",
+        " WHERE version > $1"
+        " ORDER BY 4",
         1, types, args, NULL, true, 0);
 
     if (rc == SPI_OK_SELECT)

@@ -166,6 +166,7 @@ typedef struct PgbShared
      */
     int64           kv_version;         /* highest version applied here */
     int64           kv_synced;          /* every version up to this is here */
+    int64           kv_reset_version;   /* version of the last kv_reset() seen */
     int64           leader_kv_version;  /* last version the leader advertised */
     bool            kv_seeded;          /* kv_version re-read from the table */
 

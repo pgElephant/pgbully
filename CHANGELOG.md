@@ -14,6 +14,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- A follower that missed a `kv_reset()` now receives it when it catches up,
+  and can no longer push the rows the reset dropped back into the leader
+  (#24).
 - A follower that lost a push no longer keeps the hole once a later push
   arrives; it tracks the highest version below which it holds every row and
   catches up from there (#21).
