@@ -135,6 +135,17 @@ The pull writes to the tables, so it is skipped in a read-only transaction
 and for a role without write access to them; the read then answers from the
 local copy.
 
+A read normally pulls in a transaction of its own, over a loopback
+connection to the member's own `pgbully.nodes` address, so the rows it
+pulls are committed whatever becomes of the reader's transaction, and the
+reader holds no locks on them. A read in a `REPEATABLE READ` or
+`SERIALIZABLE` transaction, or in one that has already written, would not
+see rows committed that way, or could wait for itself, so it pulls inside
+the reader's transaction instead, as `kv_sync()` always does. Those rows
+count as held only once that transaction commits: a rollback, or a
+rollback to a savepoint, takes them away and leaves the member behind, and
+the next read pulls them again.
+
 ### New leaders
 
 Because the highest id wins, a node that was down while the cluster kept
@@ -226,7 +237,9 @@ behind, measured from the highest index below which it holds every entry,
 pulls what it is missing with `rpc_log_since()` before answering
 `log_get_entry()`, or at once with `log_sync_with_leader()`. As with the
 store, the pull is skipped in a read-only transaction or for a role that
-cannot write `pgbully.log`.
+cannot write `pgbully.log`, and the pull runs in a transaction of its own
+where it can, otherwise in the reader's, whose commit the entries then wait
+for.
 
 ### New leaders
 

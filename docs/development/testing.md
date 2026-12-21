@@ -27,6 +27,7 @@ failed run are in `tmp_check/log/`.
 | `t/005_log.pl` | The replicated log on three nodes: leader-only appends reaching every follower committed, appends surviving the caller's rollback, catch-up after a lost push or a restart, the applied index surviving a restart, an entry without a majority stored but not committed, and a new leader taking the entries it lacks |
 | `t/006_initial_cluster.pl` | `pgbully.name` and `pgbully.initial_cluster` with ids by position, a fourth node joining with `initial_cluster_state = 'existing'` and syncing once added, `pgbully.data_dir` relative and absolute, `pgbully.log_level`, and invalid settings refused |
 | `t/010_removed_node.pl` | A node removed while it was down coming back: it is told to step down, learns it is out and goes idle, never leads again, and its key/value writes are not applied; the data and membership handlers refusing a sender that is not a member, and heartbeat and coordinator messages from one answered with a higher term |
+| `t/011_catch_up.pl` | The marks that say how far a node has caught up, on two nodes: a key/value or log read, or `kv_sync()`, whose transaction or savepoint rolls back, whether it pulls in a transaction of its own or in the reader's, after which the follower still holds the rows |
 
 Several suites make an RPC fail deterministically by renaming the handler
 on one node with `ALTER FUNCTION ... RENAME TO` for a moment, rather than

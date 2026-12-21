@@ -25,6 +25,8 @@
 
 #include <poll.h>
 
+#include "access/transam.h"
+#include "access/xact.h"
 #include "lib/stringinfo.h"
 #include "libpq-fe.h"
 #include "miscadmin.h"
@@ -601,6 +603,54 @@ pgbully_send_log_apply(const PgbPeer *peer, int64 log_index, int64 entry_term,
     if (rc == PGB_RPC_OK && buf[0] == '\0')
         return PGB_RPC_DECLINED;
     return rc;
+}
+
+/*
+ * Run a follower's catch-up on this node in a transaction of its own: call
+ * kv_sync(), or log_sync_with_leader() when log is true, over the loopback
+ * connection to this node's own pgbully.nodes address, through which the
+ * leader already stores its own log entries.
+ *
+ * A read that is behind catches up this way, so that the rows it pulls are
+ * committed whatever becomes of the reader's transaction.  The reader sees
+ * them only if its next query takes a new snapshot, and the pull must not
+ * wait for a row the reader itself has written, so false is returned at
+ * once, and the caller pulls in its own transaction instead, when the
+ * transaction uses one snapshot throughout or has written anything.  false
+ * too if this node has no address or cannot reach itself.
+ */
+bool
+pgbully_catch_up_on_self(bool log)
+{
+    PgbPeer     self;
+    bool        found = false;
+    char        buf[32];
+    int         i;
+
+    if (IsolationUsesXactSnapshot() ||
+        TransactionIdIsValid(GetTopTransactionIdIfAny()))
+        return false;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    for (i = 0; i < PgbCtl->npeers; i++)
+    {
+        if (PgbCtl->peers[i].in_use &&
+            PgbCtl->peers[i].node_id == PgbCtl->my_node_id)
+        {
+            self = PgbCtl->peers[i];
+            found = true;
+            break;
+        }
+    }
+    LWLockRelease(PgbCtl->lock);
+
+    if (!found)
+        return false;
+
+    return call_scalar(&self,
+                       log ? "SELECT pgbully.log_sync_with_leader()"
+                       : "SELECT pgbully.kv_sync()",
+                       0, NULL, buf, sizeof(buf)) == PGB_RPC_OK;
 }
 
 /*

@@ -389,6 +389,13 @@ extern PgbRpcResult pgbully_fetch_log_since(const PgbPeer *peer,
                                             void **result_out);
 
 /*
+ * Run a follower's catch-up of the store, or of the log, on this node in a
+ * transaction of its own, over a loopback connection.  false when the
+ * caller's transaction cannot use it, or this node cannot reach itself.
+ */
+extern bool pgbully_catch_up_on_self(bool log);
+
+/*
  * Hold a key/value write on the peers, pending, without making it visible,
  * and wait until want of them hold it, one of them reports a newer term, or
  * the deadline passes.  sent[i] is set for every peer the row was sent to,

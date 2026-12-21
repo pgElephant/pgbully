@@ -249,6 +249,101 @@ note_log(int64 idx, int64 committed, bool contiguous)
 }
 
 /*
+ * The marks a catch-up raises, kept until its transaction commits.
+ *
+ * A follower's catch-up stores the entries it pulls in the reader's
+ * transaction.  Raising log_index, log_synced and log_commit_index at once
+ * would outlive a rollback: the entries would be gone while shared memory
+ * still said they were here, and with log_synced past them nothing would
+ * ever fetch them again.  So log_catch_up() leaves them here and the commit
+ * publishes them, only ever raising a mark.  A rollback, or rolling back to
+ * a savepoint that recorded any of them, forgets them; the node then just
+ * looks behind, and the next read catches up again.
+ */
+typedef struct DeferredLogMarks
+{
+    bool        set;
+    int         level;          /* deepest nest level that recorded one */
+    int64       index;
+    int64       synced;
+    int64       commit;
+} DeferredLogMarks;
+
+static DeferredLogMarks deferred_log;
+static bool log_callbacks_registered = false;
+
+static void
+forget_log_marks(void)
+{
+    memset(&deferred_log, 0, sizeof(deferred_log));
+}
+
+static void
+log_marks_xact_callback(XactEvent event, void *arg)
+{
+    switch (event)
+    {
+        case XACT_EVENT_COMMIT:
+            if (deferred_log.set)
+            {
+                LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+                if (deferred_log.index > PgbCtl->log_index)
+                    PgbCtl->log_index = deferred_log.index;
+                if (deferred_log.synced > PgbCtl->log_synced)
+                    PgbCtl->log_synced = deferred_log.synced;
+                if (deferred_log.commit > PgbCtl->log_commit_index)
+                    PgbCtl->log_commit_index = deferred_log.commit;
+                LWLockRelease(PgbCtl->lock);
+            }
+            forget_log_marks();
+            break;
+
+        case XACT_EVENT_ABORT:
+        case XACT_EVENT_PREPARE:
+            /* A prepared transaction may commit where nothing publishes. */
+            forget_log_marks();
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void
+log_marks_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+                           SubTransactionId parentSubid, void *arg)
+{
+    int         level = GetCurrentTransactionNestLevel();
+
+    if (!deferred_log.set || deferred_log.level < level)
+        return;
+
+    if (event == SUBXACT_EVENT_ABORT_SUB)
+        forget_log_marks();
+    else if (event == SUBXACT_EVENT_COMMIT_SUB)
+        deferred_log.level = level - 1;
+}
+
+/* Publish these marks when the current transaction commits.  0 leaves one. */
+static void
+defer_log_marks(int64 idx, int64 synced, int64 committed)
+{
+    if (!log_callbacks_registered)
+    {
+        RegisterXactCallback(log_marks_xact_callback, NULL);
+        RegisterSubXactCallback(log_marks_subxact_callback, NULL);
+        log_callbacks_registered = true;
+    }
+
+    deferred_log.set = true;
+    deferred_log.level = Max(deferred_log.level,
+                             GetCurrentTransactionNestLevel());
+    deferred_log.index = Max(deferred_log.index, idx);
+    deferred_log.synced = Max(deferred_log.synced, synced);
+    deferred_log.commit = Max(deferred_log.commit, committed);
+}
+
+/*
  * Store one entry, keeping whichever entry at that index has the higher
  * term.  Caller must be inside SPI.  Returns true if the entry landed.
  */
@@ -557,7 +652,8 @@ log_catch_up(void)
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     leader_id = PgbCtl->leader_id;
-    from = Min(PgbCtl->log_synced, PgbCtl->log_commit_index);
+    from = Min(Max(PgbCtl->log_synced, deferred_log.synced),
+               Max(PgbCtl->log_commit_index, deferred_log.commit));
     advertised = PgbCtl->leader_log_index;
     if (leader_id != PGBULLY_NO_LEADER && leader_id != PgbCtl->my_node_id)
     {
@@ -605,13 +701,15 @@ log_catch_up(void)
 
     /*
      * The leader's log has no holes, so this node now holds every entry up
-     * to the highest one fetched.
+     * to the highest one fetched.  The entries are part of the caller's
+     * transaction, so the marks wait for it to commit.
      */
-    note_log(highest, committed, true);
-
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
-    synced = PgbCtl->log_synced;
+    synced = Max(PgbCtl->log_synced, deferred_log.synced);
     LWLockRelease(PgbCtl->lock);
+    if (highest > synced)
+        synced = highest;
+    defer_log_marks(highest, synced, committed);
 
     return synced >= advertised;
 }
@@ -628,10 +726,13 @@ log_freshen(void)
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     behind = (PgbCtl->state != PGB_LEADER &&
-              PgbCtl->leader_log_index > PgbCtl->log_synced);
+              PgbCtl->leader_log_index > Max(PgbCtl->log_synced,
+                                             deferred_log.synced));
     LWLockRelease(PgbCtl->lock);
 
-    if (behind && !XactReadOnly && may_write_log())
+    /* In a transaction of its own where it can; see freshen() in kv.c. */
+    if (behind && !XactReadOnly && may_write_log() &&
+        !pgbully_catch_up_on_self(true))
         log_catch_up();
 }
 

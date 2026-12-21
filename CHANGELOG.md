@@ -51,6 +51,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a removed node cannot take the cluster over (#15).
 
 ### Fixed
+- A key/value or log read on a follower whose transaction rolls back no
+  longer leaves the follower permanently behind.  A read now catches up in
+  a transaction of its own, over a loopback connection, where it can;
+  where it pulls in the reader's transaction instead, as in `REPEATABLE
+  READ` or with `kv_sync()`, the rows count as held only once that
+  transaction commits (#35).
 - `get_command_status()` no longer returns a key or message cut in the
   middle of a multibyte character (#43).
 - A commit that wrote many keys no longer waits once per row for every

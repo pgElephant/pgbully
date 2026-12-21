@@ -349,6 +349,107 @@ raise_high_water(int64 v)
     raise_marks(v, 0, 0);
 }
 
+/* -------------------------------------------------------------------------
+ * Shared-memory marks at commit
+ *
+ * Catching up changes pgbully.kv inside the caller's transaction, but the
+ * marks in shared memory are not transactional.  Raised at once, they would
+ * outlive a rollback: a follower whose reader rolled back would keep claiming
+ * rows it no longer holds and never fetch them again.  So these marks are
+ * collected here and published by the transaction's commit.  A rollback, or
+ * rolling back to a savepoint that recorded any of them, forgets them; the
+ * node then just looks behind, and the next read catches up again.
+ *
+ * Publishing only ever raises a mark, never lowers it.
+ * ------------------------------------------------------------------------- */
+
+typedef struct DeferredMarks
+{
+    bool        set;
+    int         level;          /* deepest nest level that recorded one */
+    int64       version;
+    int64       synced;
+    int64       reset;
+} DeferredMarks;
+
+static DeferredMarks deferred_marks;
+static bool mark_callbacks_registered = false;
+
+static void
+forget_marks(void)
+{
+    memset(&deferred_marks, 0, sizeof(deferred_marks));
+}
+
+static void
+marks_xact_callback(XactEvent event, void *arg)
+{
+    switch (event)
+    {
+        case XACT_EVENT_COMMIT:
+            if (deferred_marks.set)
+            {
+                LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+                if (deferred_marks.version > PgbCtl->kv_version)
+                    PgbCtl->kv_version = deferred_marks.version;
+                if (deferred_marks.synced > PgbCtl->kv_synced)
+                    PgbCtl->kv_synced = deferred_marks.synced;
+                if (deferred_marks.reset > PgbCtl->kv_reset_version)
+                    PgbCtl->kv_reset_version = deferred_marks.reset;
+                LWLockRelease(PgbCtl->lock);
+            }
+            forget_marks();
+            break;
+
+        case XACT_EVENT_ABORT:
+        case XACT_EVENT_PREPARE:
+            /*
+             * A prepared transaction commits later, perhaps in another
+             * session, where nothing would publish these.  Leaving them
+             * unpublished costs at most one more catch-up.
+             */
+            forget_marks();
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void
+marks_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+                       SubTransactionId parentSubid, void *arg)
+{
+    int         level = GetCurrentTransactionNestLevel();
+
+    if (!deferred_marks.set || deferred_marks.level < level)
+        return;
+
+    if (event == SUBXACT_EVENT_ABORT_SUB)
+        forget_marks();
+    else if (event == SUBXACT_EVENT_COMMIT_SUB)
+        deferred_marks.level = level - 1;
+}
+
+/* Publish these marks when the current transaction commits.  0 leaves one. */
+static void
+defer_marks(int64 version, int64 synced, int64 reset)
+{
+    if (!mark_callbacks_registered)
+    {
+        RegisterXactCallback(marks_xact_callback, NULL);
+        RegisterSubXactCallback(marks_subxact_callback, NULL);
+        mark_callbacks_registered = true;
+    }
+
+    deferred_marks.set = true;
+    deferred_marks.level = Max(deferred_marks.level,
+                               GetCurrentTransactionNestLevel());
+    deferred_marks.version = Max(deferred_marks.version, version);
+    deferred_marks.synced = Max(deferred_marks.synced, synced);
+    deferred_marks.reset = Max(deferred_marks.reset, reset);
+}
+
 /*
  * Apply a kv_reset() at the given version: drop every row older than it and
  * remember the reset, durably, so that no older row is ever let back in.
@@ -1158,6 +1259,9 @@ expire_pending(void)
  * force set, by kv_sync(), which asks the leader whatever it last heard on a
  * heartbeat.  Caller must be inside SPI.  Silently does nothing if the leader is unreachable --
  * a stale answer beats an error, and the next read tries again.
+ *
+ * The rows land in the caller's transaction, so the marks in shared memory
+ * are raised only when it commits; see defer_marks().
  */
 static void
 catch_up(bool force)
@@ -1176,7 +1280,7 @@ catch_up(bool force)
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     leader_id = PgbCtl->leader_id;
-    from = PgbCtl->kv_synced;
+    from = Max(PgbCtl->kv_synced, deferred_marks.synced);
     advertised = PgbCtl->leader_kv_version;
     if (leader_id != PGBULLY_NO_LEADER && leader_id != PgbCtl->my_node_id)
     {
@@ -1252,7 +1356,9 @@ catch_up(bool force)
      */
     if (advertised > highest)
         highest = advertised;
-    note_applied(highest, true);
+    if (highest > from)
+        raise_marks(0, highest, 0);
+    defer_marks(highest, highest, 0);
 
     if (n > 0)
     {
@@ -1501,15 +1607,22 @@ freshen(void)
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     behind = (PgbCtl->state != PGB_LEADER &&
-              PgbCtl->leader_kv_version > PgbCtl->kv_synced);
+              PgbCtl->leader_kv_version > Max(PgbCtl->kv_synced,
+                                              deferred_marks.synced));
     LWLockRelease(PgbCtl->lock);
 
     /*
      * Catching up writes to the table, which a read-only transaction -- on a
      * hot standby too -- may not do.  Answer from the local copy instead;
      * the next read-write read, or the leader's next write, catches up.
+     *
+     * Where it can, the pull runs in a transaction of its own, so that the
+     * reader neither holds locks on the rows it pulled nor takes them away
+     * by rolling back.  Otherwise it runs in the reader's transaction, and
+     * the marks follow its outcome; see defer_marks().
      */
-    if (behind && !XactReadOnly && may_write_store())
+    if (behind && !XactReadOnly && may_write_store() &&
+        !pgbully_catch_up_on_self(false))
         catch_up(false);
 }
 
@@ -2156,8 +2269,9 @@ pgbully_kv_sync(PG_FUNCTION_ARGS)
     catch_up(true);
     SPI_finish();
 
+    /* Counting what this transaction pulled, which it publishes at commit. */
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
-    v = PgbCtl->kv_version;
+    v = Max(PgbCtl->kv_version, deferred_marks.version);
     LWLockRelease(PgbCtl->lock);
 
     PG_RETURN_INT64(v);
