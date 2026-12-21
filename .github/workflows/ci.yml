@@ -1,3 +1,8 @@
+# Lint, the build with -Werror and the integration and TAP tests on every
+# supported PostgreSQL, a macOS build, and one DEB and one RPM package built
+# and tested the way Release builds them all.  The documentation is built by
+# docs.yml.
+
 name: CI
 
 on:
@@ -6,79 +11,124 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  docs:
-    name: Documentation
-    runs-on: ubuntu-latest
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - name: Check out
+        uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      # Trailing whitespace, a space before a tab, and blank lines at the end
+      # of a file, in every tracked file.
+      - name: Whitespace
+        run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD
 
-      - name: Install MkDocs
-        run: pip install -r docs-requirements.txt
+      # A fixed shellcheck, so that its findings do not change with the runner
+      # image; actionlint also runs it on every run: block.
+      - name: Install shellcheck
+        run: |
+          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz |
+            tar -xJ --strip-components=1 -C "$RUNNER_TEMP" shellcheck-v0.12.0/shellcheck
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
-      - name: Build the site
-        run: mkdocs build --strict
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color
 
-  build-and-test:
-    name: PostgreSQL ${{ matrix.pgversion }}
-    runs-on: ubuntu-latest
+      - name: shellcheck
+        run: |
+          shellcheck --version | head -n 2
+          git ls-files -z '*.sh' | xargs -0 shellcheck --severity=warning
+
+  test:
+    name: PostgreSQL ${{ matrix.postgresql }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        pgversion: [15, 16, 17, 18]
-
+        postgresql: ['15', '16', '17', '18']
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.postgresql }}/bin/pg_config
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - name: Check out
+        uses: actions/checkout@v7
 
-      - name: Install PostgreSQL ${{ matrix.pgversion }} and build deps
+      # libipc-run-perl is what the TAP suite (PostgreSQL::Test::Cluster)
+      # needs; the integration test needs nothing beyond PostgreSQL.
+      - name: Install PostgreSQL ${{ matrix.postgresql }}
         run: |
-          sudo apt-get update
-          sudo sh -c 'echo "deb https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
-          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/pgdg.gpg
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            postgresql-${{ matrix.pgversion }} \
-            postgresql-server-dev-${{ matrix.pgversion }} \
-            libipc-run-perl gcc make
+          sudo apt-get install -q -y --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -q -y --no-install-recommends \
+            libipc-run-perl \
+            postgresql-${{ matrix.postgresql }} \
+            postgresql-server-dev-${{ matrix.postgresql }}
 
+      # COPT is appended to CFLAGS by PGXS: a new warning fails the build.
       - name: Build
-        run: make PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
+        run: make -j "$(nproc)" COPT=-Werror
 
+      # sudo does not pass PG_CONFIG on; without it, make would install into
+      # whichever PostgreSQL the runner image has on its PATH.
       - name: Install
-        run: sudo make install PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config
+        run: sudo make install PG_CONFIG="$PG_CONFIG"
 
-      - name: Integration test (dependency-free)
-        run: |
-          # Run as the postgres superuser so initdb/pg_ctl work.
-          sudo chmod o+rwx .
-          sudo -u postgres env PATH="/usr/lib/postgresql/${{ matrix.pgversion }}/bin:$PATH" \
-            PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config \
-            BASE_PORT=55600 \
-            ./test/integration.sh
+      # Three throwaway servers: the initial election, failover, the bully's
+      # return and the single-leader invariant.
+      - name: Integration test
+        env:
+          BASE_PORT: '55600'
+        run: test/integration.sh
 
-      - name: TAP regression suite
-        run: |
-          # initdb refuses to run as root, and the runner user is not root, so
-          # this runs unprivileged and owns everything it creates.  Clear any
-          # root-owned leftovers from the steps above first.
-          sudo rm -rf tmp_check
-          make installcheck \
-            PG_CONFIG=/usr/lib/postgresql/${{ matrix.pgversion }}/bin/pg_config \
-          || (echo "---- test logs ----"; \
-              find . -name 'regress_log_*' -exec cat {} + ; exit 1)
+      - name: TAP tests
+        run: make installcheck
 
       - name: Upload test logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: test-logs-pg${{ matrix.pgversion }}
+          name: test-logs-pg${{ matrix.postgresql }}
           path: |
             tmp_check/log/
+            t/tmp_check/log/
           if-no-files-found: ignore
           retention-days: 7
+
+  macos:
+    name: macOS (PostgreSQL 18)
+    runs-on: macos-15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Install PostgreSQL 18
+        run: |
+          brew install postgresql@18
+          echo "PG_CONFIG=$(brew --prefix postgresql@18)/bin/pg_config" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: make -j "$(sysctl -n hw.ncpu)"
+
+      - name: Install
+        run: make install
+
+      - name: Integration test
+        run: test/integration.sh
+
+  packages:
+    name: Packages
+    uses: ./.github/workflows/packages.yml
+    with:
+      postgresql: '["18"]'
+      ubuntu: '["24.04"]'
+      el: '["9"]'
+      arch: '["amd64"]'

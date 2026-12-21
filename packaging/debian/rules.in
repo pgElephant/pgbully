@@ -1,0 +1,22 @@
+#!/usr/bin/make -f
+
+PG_CONFIG = /usr/lib/postgresql/@PG_MAJOR@/bin/pg_config
+PKG_DIR = $(CURDIR)/debian/postgresql-@PG_MAJOR@-pgbully
+
+# with_llvm=no: no JIT bitcode, so the build does not need clang.
+MAKE_ARGS = PG_CONFIG=$(PG_CONFIG) with_llvm=no
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) $(MAKE_ARGS)
+
+override_dh_auto_install:
+	$(MAKE) $(MAKE_ARGS) DESTDIR=$(PKG_DIR) install
+
+# The tests need running servers; CI runs them against the installed package.
+override_dh_auto_test:
+
+override_dh_auto_clean:
+	$(MAKE) $(MAKE_ARGS) clean

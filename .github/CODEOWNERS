@@ -10,3 +10,4 @@
 /t/                     @pgElephant/maintainers
 /test/                  @pgElephant/maintainers
 /.github/workflows/     @pgElephant/maintainers
+/packaging/             @pgElephant/maintainers

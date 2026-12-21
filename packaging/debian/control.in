@@ -1,0 +1,27 @@
+Source: pgbully
+Section: database
+Priority: optional
+Maintainer: pgEdge, Inc. <support@pgedge.com>
+Build-Depends: debhelper-compat (= 13),
+               postgresql-server-dev-@PG_MAJOR@,
+               libpq-dev
+Standards-Version: 4.6.2
+Rules-Requires-Root: no
+Homepage: https://github.com/pgElephant/pgbully
+Vcs-Git: https://github.com/pgElephant/pgbully.git
+Vcs-Browser: https://github.com/pgElephant/pgbully
+
+Package: postgresql-@PG_MAJOR@-pgbully
+Architecture: any
+Depends: ${misc:Depends},
+         ${shlibs:Depends},
+         postgresql-@PG_MAJOR@
+Description: Bully-algorithm leader election for PostgreSQL @PG_MAJOR@
+ pgBully turns a set of PostgreSQL servers into a cluster that always agrees
+ on a single leader.  A background worker on each server exchanges heartbeat
+ and election messages with its peers over libpq and runs the Bully
+ algorithm: the reachable server with the highest id leads, and failover to
+ the next-highest is automatic.  No external coordinator is needed.
+ .
+ This package is built for PostgreSQL @PG_MAJOR@.  pgbully must be listed in
+ shared_preload_libraries.
