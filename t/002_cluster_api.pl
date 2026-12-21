@@ -257,6 +257,14 @@ $n2->safe_psql('postgres',
 is($n2->safe_psql('postgres', "SELECT coalesce(pgbully.kv_get('fenced'), 'gone')"),
     'ok', 'the same write in the current term is accepted');
 
+is($n2->safe_psql('postgres', <<'SQL'),
+SELECT proretset FROM pg_proc
+WHERE oid = 'pgbully.kv_get_stats()'::regprocedure
+SQL
+    't', 'kv_get_stats() is declared as returning a set');
+is($n2->safe_psql('postgres', 'SELECT count(*) FROM pgbully.kv_get_stats()'),
+    '1', 'and returns exactly one row');
+
 my $stats = $n2->safe_psql('postgres',
     'SELECT active_entries > 0 AND puts > 0 FROM pgbully.kv_get_stats()');
 is($stats, 't', 'kv_get_stats() reports real numbers');

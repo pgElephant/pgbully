@@ -17,6 +17,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `VOLATILE`; as `STABLE` a long query could keep seeing a leader that had
   already changed (#12).
 
+### Changed
+- `pgbully.kv_get_stats()` is declared `RETURNS TABLE`, returning its one row
+  as a set (#10).
+
 ## [1.0.0] - 2026-06-03
 
 Initial release.

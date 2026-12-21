@@ -472,16 +472,16 @@ CREATE FUNCTION pgbully.kv_list_keys()
     AS 'MODULE_PATHNAME', 'pgbully_kv_list_keys'
     LANGUAGE C;
 
-CREATE FUNCTION pgbully.kv_get_stats(
-    OUT num_entries         integer,
-    OUT total_operations    bigint,
-    OUT last_applied_index  bigint,
-    OUT puts                bigint,
-    OUT deletes             bigint,
-    OUT gets                bigint,
-    OUT active_entries      integer,
-    OUT deleted_entries     integer)
-    RETURNS record
+CREATE FUNCTION pgbully.kv_get_stats()
+    RETURNS TABLE(
+        num_entries         integer,
+        total_operations    bigint,
+        last_applied_index  bigint,
+        puts                bigint,
+        deletes             bigint,
+        gets                bigint,
+        active_entries      integer,
+        deleted_entries     integer)
     AS 'MODULE_PATHNAME', 'pgbully_kv_get_stats'
     LANGUAGE C;
 

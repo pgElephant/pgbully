@@ -273,7 +273,7 @@ SELECT pgbully.kv_list_keys();
  ["app/mode","app/owner"]
 ```
 
-### `pgbully.kv_get_stats() → record`
+### `pgbully.kv_get_stats() → table`
 
 | Column | Type | Notes |
 |---|---|---|

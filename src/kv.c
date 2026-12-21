@@ -825,7 +825,7 @@ pgbully_kv_list_keys(PG_FUNCTION_ARGS)
 }
 
 /*
- * kv_get_stats() -> one row.
+ * kv_get_stats() -> one row, returned as a set.
  *
  * last_applied_index is the store's version counter: the same number the
  * leader advertises on its heartbeats.
@@ -833,8 +833,7 @@ pgbully_kv_list_keys(PG_FUNCTION_ARGS)
 Datum
 pgbully_kv_get_stats(PG_FUNCTION_ARGS)
 {
-    TupleDesc   tupdesc;
-    HeapTuple   tuple;
+    ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
     Datum       values[8];
     bool        nulls[8];
     int64       active = 0;
@@ -844,12 +843,7 @@ pgbully_kv_get_stats(PG_FUNCTION_ARGS)
 
     require_shmem();
 
-    if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-        ereport(ERROR,
-                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("function returning record called in context "
-                        "that cannot accept type record")));
-    tupdesc = BlessTupleDesc(tupdesc);
+    InitMaterializedSRF(fcinfo, 0);
 
     SPI_connect();
     ensure_seeded();
@@ -881,8 +875,9 @@ pgbully_kv_get_stats(PG_FUNCTION_ARGS)
     values[6] = Int32GetDatum((int32) active);
     values[7] = Int32GetDatum((int32) tombstones);
 
-    tuple = heap_form_tuple(tupdesc, values, nulls);
-    PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
+    tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+
+    return (Datum) 0;
 }
 
 /*
