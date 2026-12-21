@@ -132,8 +132,9 @@ and for debugging; applications should not call them. None is executable by
 | `pgbully.rpc_kv_stage` | `(key text, value text, deleted boolean, version bigint, term bigint, sender_id integer DEFAULT 0)` | `bigint` | hold an uncommitted key/value write, invisible, until the leader commits or discards it; this node's term, or `NULL` if the row predates a reset here or the sender is not a member |
 | `pgbully.rpc_kv_discard` | `(key text, version bigint, sender_id integer DEFAULT 0)` | `boolean` | the leader rolled back a held write; whether it was held here (`false` if the sender is not a member) |
 | `pgbully.rpc_kv_apply` | `(key text, value text, deleted boolean, version bigint, term bigint, sender_id integer DEFAULT 0)` | `bigint` | apply one committed key/value row, unless its term is older than ours or the sender is not a member; this node's store version |
-| `pgbully.rpc_kv_since` | `(from_version bigint)` | `setof (key text, value text, deleted boolean, version bigint)` | rows applied after `from_version`, for a peer catching up; a reset made since then comes first, as a row with an empty key |
-| `pgbully.rpc_log_apply` | `(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint, sender_id integer DEFAULT 0)` | `bigint` | store one log entry and learn the leader's commit index; this node's last index, or `NULL` if refused as coming from an older term or from a sender that is not a member |
+| `pgbully.rpc_kv_since` | `(from_version bigint)` | `setof (key text, value text, deleted boolean, version bigint, term bigint)` | rows applied after `from_version`, with the term each was written in, for a peer catching up or a leader reconciling; a reset made since then comes first, as a deleted row with an empty key, and the version at which this node as leader last changed its store reconciling comes as a row with an empty key that is not deleted |
+| `pgbully.rpc_kv_reconcile` | `(history_term bigint, version bigint, sender_id integer DEFAULT 0)` | `bigint` | on the leader, merge the members' stores into its own once per term, or again if the caller's history is later than the leader's; the leader's term, or `NULL` if this node does not lead or the sender is not a member |
+| `pgbully.rpc_log_apply` | `(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint, sender_id integer DEFAULT 0, prev_term bigint DEFAULT -1)` | `bigint` | store one log entry and learn the leader's commit index; this node's last index, or `NULL` if refused as coming from an older term or from a sender that is not a member, or because this node does not hold the entry before it at `prev_term` or would give up a committed entry for it (`-1` skips that check) |
 | `pgbully.rpc_log_since` | `(from_index bigint)` | `setof (log_index bigint, term bigint, data text, committed boolean)` | entries after `from_index`, for a peer catching up or a new leader filling its log |
 | `pgbully.rpc_membership_apply` | `(sender_term bigint, member_term bigint, member_version bigint, node_ids integer[], conninfos text[], sender_id integer DEFAULT 0)` | `boolean` | install a membership list from the leader; whether this node now holds exactly that list (`false` if the sender is neither a member nor named in a newer list it sends) |
 | `pgbully.rpc_membership` | `()` | `setof (member_term bigint, member_version bigint, node_id integer, conninfo text)` | this node's membership, for a peer catching up |
@@ -202,7 +203,8 @@ GRANT EXECUTE ON FUNCTION
     pgbully.rpc_kv_discard(text, bigint, integer),
     pgbully.rpc_kv_apply(text, text, boolean, bigint, bigint, integer),
     pgbully.rpc_kv_since(bigint),
-    pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint, integer),
+    pgbully.rpc_kv_reconcile(bigint, bigint, integer),
+    pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint, integer, bigint),
     pgbully.rpc_log_since(bigint),
     pgbully.rpc_membership_apply(bigint, bigint, bigint, integer[], text[], integer),
     pgbully.rpc_membership()

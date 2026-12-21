@@ -51,9 +51,10 @@ rpc_election(from_id integer) returns integer | volatile strict | -
 rpc_heartbeat(leader_id integer, term bigint, kv_version bigint, log_index bigint, member_term bigint, member_version bigint) returns bigint | volatile | -
 rpc_kv_apply(key text, value text, deleted boolean, version bigint, term bigint, sender_id integer) returns bigint | volatile | -
 rpc_kv_discard(key text, version bigint, sender_id integer) returns boolean | volatile strict | -
-rpc_kv_since(from_version bigint, OUT key text, OUT value text, OUT deleted boolean, OUT version bigint) returns SETOF record | volatile strict | -
+rpc_kv_reconcile(history_term bigint, version bigint, sender_id integer) returns bigint | volatile strict | -
+rpc_kv_since(from_version bigint, OUT key text, OUT value text, OUT deleted boolean, OUT version bigint, OUT term bigint) returns SETOF record | volatile strict | -
 rpc_kv_stage(key text, value text, deleted boolean, version bigint, term bigint, sender_id integer) returns bigint | volatile | -
-rpc_log_apply(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint, sender_id integer) returns bigint | volatile strict | -
+rpc_log_apply(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint, sender_id integer, prev_term bigint) returns bigint | volatile strict | -
 rpc_log_since(from_index bigint, OUT log_index bigint, OUT term bigint, OUT data text, OUT committed boolean) returns SETOF record | volatile strict | -
 rpc_membership(OUT member_term bigint, OUT member_version bigint, OUT node_id integer, OUT conninfo text) returns SETOF record | volatile | -
 rpc_membership_apply(sender_term bigint, member_term bigint, member_version bigint, node_ids integer[], conninfos text[], sender_id integer) returns boolean | volatile strict | -

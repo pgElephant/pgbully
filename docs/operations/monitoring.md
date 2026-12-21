@@ -83,7 +83,7 @@ up when they next catch up.
 | Stale heartbeat on a follower | `heartbeat_age_ms` above `pgbully.election_timeout` | the leader is gone or unreachable from this node |
 | Election churn | `elections_started` or `pgbully.term()` climbing steadily | timeouts too tight or a flapping network; see [tuning the timeouts](../user-guide/configuration.md#tuning-the-timeouts) |
 | Member down | `unavailable` in `pgbully.member_list` on the leader, persisting | investigate that node or the network path to it |
-| Key/value divergence | `endpoint_hashkv.hash` differs between nodes for longer than a heartbeat or two | a node is behind and not catching up, or the store diverged after a partition |
+| Key/value divergence | `endpoint_hashkv.hash` differs between nodes for longer than a heartbeat or two | a node is behind and not catching up, or cannot reconcile with the leader after a partition; see [split brain](../concepts/split-brain.md#detecting-divergence) |
 | Worker down | `pgbully.get_worker_state() <> 'RUNNING'` | the worker is not running, or `pgbully.enabled` is off |
 
 ## Logs

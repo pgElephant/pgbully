@@ -51,6 +51,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a removed node cannot take the cluster over (#15).
 
 ### Fixed
+- After a partition heals, the key/value store and the replicated log
+  converge on every node instead of keeping both sides' writes at the same
+  versions and indexes.  Every row now keeps the term it was written in, and
+  `rpc_kv_since()` returns it.  Once per term the leader merges the members'
+  stores, taking one with a later history term as its own, through the new
+  `rpc_kv_reconcile()`, and each follower then takes the leader's store;
+  dropped rows are reported in the server log.  A follower takes a log entry
+  only if it holds the leader's entry before it (the new `prev_term`
+  argument of `rpc_log_apply()`), a different entry is replaced with
+  everything after it, and only a current-term entry held by a majority is
+  committed, so a minority's entry is never marked committed.  In each term
+  the leader takes a member's entries where they win, a committed entry over
+  an uncommitted one, otherwise the higher term (#44).
 - A `kv_reset()` that rolls back no longer leaves the shared reset version
   raised, which made the leader refuse rows at or below it until a restart;
   the reset version is raised when the transaction commits (#42).

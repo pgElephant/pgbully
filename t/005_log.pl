@@ -36,7 +36,7 @@ sub wait_for
     return 0;
 }
 
-my $apply_sig = 'pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint, integer)';
+my $apply_sig = 'pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint, integer, bigint)';
 
 sub push_block
 {
@@ -49,7 +49,7 @@ sub push_resume
 {
     my ($node) = @_;
     $node->safe_psql('postgres',
-        'ALTER FUNCTION pgbully.rpc_log_apply_off(bigint, bigint, text, bigint, bigint, integer)'
+        'ALTER FUNCTION pgbully.rpc_log_apply_off(bigint, bigint, text, bigint, bigint, integer, bigint)'
       . ' RENAME TO rpc_log_apply');
 }
 
@@ -145,12 +145,11 @@ is($n1->safe_psql('postgres', 'SELECT pgbully.log_get_entry(3)'),
     'e3', 'and so does the follower: the copies never disagree');
 
 # ---------------------------------------------------------------------------
-# 3. A lost push is pulled even after a later push arrives
+# 3. A lost push is pulled by the next read, or sent with the next entry
 # ---------------------------------------------------------------------------
 push_block($n1);
 $n3->safe_psql('postgres', "SELECT pgbully.replicate_entry('e4')");
 push_resume($n1);
-$n3->safe_psql('postgres', "SELECT pgbully.replicate_entry('e5')");
 is($n1->safe_psql('postgres', 'SELECT count(*) FROM pgbully.log WHERE log_index = 4'),
     '0', 'node 1 missed entry 4');
 usleep(600_000);    # a heartbeat advertises the leader's index
@@ -158,9 +157,21 @@ is($n1->safe_psql('postgres', 'SELECT pgbully.log_get_entry(4)'),
     'e4', 'its next read pulls the entry it missed');
 is(entries_of($n1), entries_of($n3), 'node 1 now holds what the leader holds');
 
+# A follower takes an entry only if it holds the one before it, so the
+# leader sends a follower that missed one what it lacks along with the next.
+push_block($n1);
+$n3->safe_psql('postgres', "SELECT pgbully.replicate_entry('e5')");
+push_resume($n1);
+is($n1->safe_psql('postgres', 'SELECT count(*) FROM pgbully.log WHERE log_index = 5'),
+    '0', 'node 1 missed entry 5');
+
 push_block($n2);
 $n3->safe_psql('postgres', "SELECT pgbully.replicate_entry('e6')");
 push_resume($n2);
+is($n1->safe_psql('postgres',
+        'SELECT string_agg(data, \',\' ORDER BY log_index) FROM pgbully.log'
+      . ' WHERE log_index IN (5, 6) AND committed'),
+    'e5,e6', 'the next entry brought node 1 entry 5 too, and both committed');
 is($n2->safe_psql('postgres', 'SELECT pgbully.log_sync_with_leader()'),
     't', 'log_sync_with_leader() reports the follower caught up');
 is(entries_of($n2), entries_of($n3), 'and it holds what the leader holds');

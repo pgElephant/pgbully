@@ -53,7 +53,7 @@ sub rpc_resume
 }
 
 my $row_args = 'text, text, boolean, bigint, bigint, integer';
-my $log_args = 'bigint, bigint, text, bigint, bigint, integer';
+my $log_args = 'bigint, bigint, text, bigint, bigint, integer, bigint';
 
 for my $i (0 .. 1)
 {

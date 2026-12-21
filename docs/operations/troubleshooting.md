@@ -118,5 +118,5 @@ read when it learns from a heartbeat that it is behind, but not in a
 read-only transaction or for a role without write access to the tables. Use
 `pgbully.kv_sync()` or `pgbully.log_sync_with_leader()` to pull at once, and
 compare `pgbully.endpoint_hashkv` with the leader's. If the hashes stay
-different after a partition, see
-[detecting and repairing divergence](../concepts/split-brain.md#detecting-and-repairing-divergence).
+different for more than a few heartbeats after a partition heals, see
+[detecting divergence](../concepts/split-brain.md#detecting-divergence).

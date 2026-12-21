@@ -64,46 +64,109 @@ During the partition each side keeps working:
 - On the side **with** a majority, writes return `true` and log entries are
   committed as usual.
 
-When the partition heals, pgBully does **not** reconcile the two histories:
+When the partition heals, the new leader reconciles the two histories, and
+every node ends up with the same key/value rows and the same log.
 
-- **Key/value store.** Both leaders numbered their writes from the same
-  counter value, so the two sides can hold different rows under the same
-  versions. After the heal, every node compares only version numbers, sees
-  nothing to fetch, and keeps what it has: the new leader keeps the rows
-  written on its side, and members that were on the other side keep theirs.
-  Writes one side made beyond the versions the other side reached are
-  exchanged normally. The result can be a store that differs between nodes,
-  key by key, until each affected key is written again.
-- **Replicated log.** Both leaders appended at the same indexes. A member
-  that holds an entry at an index keeps the one with the higher term, and a
-  new leader fills only the indexes it lacks, so after the heal the leader
-  and the members can hold different entries at the same index, and an entry
-  the minority side could not commit can end up committed on the leader.
+### The key/value store
 
-In both cases the outcome depends on which node leads after the heal (the
-highest id), not on which side had the majority. This was observed with a
-three-node cluster partitioned into `{3}` and `{1, 2}`: after the heal, node
-3 led with its own key/value rows and log entry, and nodes 1 and 2 kept the
-ones written on their side.
+Both leaders numbered their writes from the same counter value, so the two
+sides hold different rows under the same versions. Each row records the term
+it was written in, and that tells the two histories apart:
 
-### Detecting and repairing divergence
+- A node's **history term** is the highest term of the rows it holds. Of
+  two histories, the one with the higher history
+  term is the later leader's, and **wins**. At the same version, the row
+  written at the higher term wins.
+- In each new term, every follower first asks the leader to reconcile
+  (`rpc_kv_reconcile()`). The leader fetches the stores of the members it
+  can reach. If one has a later history than its own, the leader **takes
+  that store as its own**: it drops its rows that the store does not hold at
+  the same version or later, and takes the store's rows. It also takes any
+  newer rows from members with the same history.
+- The follower then fetches the leader's whole store and takes it as its own
+  in the same way. Until it has done so in the current term, it takes
+  nothing else from the leader. Followers do this from a background worker
+  that a heartbeat starts, and before a read or `kv_sync()`. A leader also
+  reconciles before its own first write in a term: that write alone would
+  give its store the newest term.
+- Rows written in the current term are never dropped, since only the current
+  leader writes them. A leader that takes another store bumps its version;
+  followers that had already checked their store in this term see that
+  version when they next catch up, and check again.
 
-After a partition, compare the nodes:
+Every row dropped is reported in the server log:
+
+```text
+LOG:  pgbully: taking the store of node 1, written up to term 4, over this node's, written up to term 3
+LOG:  pgbully: dropped key "only3" at version 3, term 3, which node 1 does not hold
+```
+
+In the three-node example, node 3 wrote at term 1 and nodes 1 and 2 at term
+2. After the heal, node 3 leads at term 3 and takes the store of node 1 or
+2: node 3's own rows from the partition are dropped, and every node holds
+the rows written on the `{1, 2}` side.
+
+The history term decides, not which side held a majority. A node that is cut
+off alone elects itself at a newer term than the majority's leader; if your
+application writes to it there, its writes win after the heal and the
+majority's writes from the same time are dropped, although `kv_put()`
+returned `NULL` on it and `true` on the majority. Fence leader-only writes as
+described below if that matters to you.
+
+### The replicated log
+
+The log follows the same rules as Raft's, apart from how the leader is
+chosen:
+
+- A member takes an entry only if it already holds the leader's entry just
+  before it. Where it holds a different entry at the same index, the
+  leader's replaces it and everything after it is dropped. So a member that
+  takes an entry holds the same log as the leader up to that entry.
+- An entry is **committed** only when a majority holds it, and only an entry
+  of the leader's current term is committed by counting the members that
+  hold it; an earlier entry is committed with it. A minority's entry is
+  never marked committed.
+- Before it pushes anything to a member in a new term, the leader compares
+  the member's log with its own from its commit index on. At the first index
+  where they differ, the entry that wins replaces the other and the entries
+  after it follow: a **committed entry wins over one that is not**, and
+  otherwise the entry written at the **higher term** wins. A member that
+  cannot be reached is compared when it can, before it is sent anything.
+- A member that refuses an entry because it lacks the one before it is sent
+  the entries it lacks. Once per term, a follower also checks its log
+  against the leader's before a read or `log_sync_with_leader()`, and drops
+  entries past the leader's last one that are not committed and come from an
+  earlier term.
+
+So the committed entry from the `{1, 2}` side wins at index 2 over node 3's
+term-1 entry. In the other direction, an entry that a node cut off alone
+wrote at a newer term loses to the entry the majority committed at the same
+index, because a committed entry wins. Replaced entries are reported in the
+server log:
+
+```text
+LOG:  pgbully: replaced log entry 2 of term 3 and every entry after it with the leader's entry of term 4
+```
+
+A committed entry is never replaced by one that is not committed, so an
+application that applies only committed entries (`log_apply()` refuses any
+other) does not see an applied entry change.
+
+### Detecting divergence
+
+Reconciliation happens within a heartbeat or two of the new leader's first
+heartbeat. To check it, compare the nodes:
 
 ```sql
 -- on every node; equal hashes mean equal live key/value rows
 SELECT endpoint, hash FROM pgbully.endpoint_hashkv;
 
 -- on every node; compare entry by entry
-SELECT log_index, term, data FROM pgbully.log ORDER BY log_index;
+SELECT log_index, term, data, committed FROM pgbully.log ORDER BY log_index;
 ```
 
-To repair the key/value store, write the correct value of each affected key
-again on the leader (a new write takes a new version and replaces the key
-everywhere), or, if the store can be rebuilt, call `pgbully.kv_reset()` and
-write it afresh. pgBully has no function to rewrite log entries already
-held; an application that cannot tolerate a divergent log should not use the
-replicated log across partitions.
+`kv_sync()` and `log_sync_with_leader()` on a follower, and
+`log_sync_with_leader()` on the leader, run the steps above at once.
 
 ## Fencing in your application
 

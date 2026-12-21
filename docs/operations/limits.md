@@ -32,8 +32,9 @@ pgBully's election is timeout-based, not a quorum consensus protocol.
   to fence.
 - **The key/value store and the log are not consensus stores.** Leadership is
   decided by id, not by who holds the most data. A write can be lost with
-  the leader that committed it, and after a partition the two sides' writes
-  are not reconciled. See
+  the leader that committed it, and after a partition the side with the
+  newer term keeps its key/value writes, whether or not it held a majority;
+  see [split brain](../concepts/split-brain.md#what-happens-to-the-data),
   [what the key/value store guarantees](../concepts/replication.md#what-the-keyvalue-store-guarantees)
   and [what the log guarantees](../concepts/replication.md#what-the-log-guarantees).
 - **Reads are local.** They may be stale by up to a heartbeat, and in a

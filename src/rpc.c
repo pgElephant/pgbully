@@ -274,6 +274,7 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     int64       our_kv;
     bool        leader_behind;
     bool        following;
+    bool        unverified;
 
     require_shmem();
 
@@ -331,6 +332,7 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     leader_behind = (leader != PgbCtl->my_node_id && our_kv > leader_kv);
     following = (term == PgbCtl->term && PgbCtl->leader_id == leader &&
                  leader != PgbCtl->my_node_id);
+    unverified = (following && PgbCtl->kv_verified_term != term);
 
     /*
      * Remember how far ahead the leader's key/value store and log are.  A
@@ -375,9 +377,11 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     /*
      * A leader that won on its node id can still be behind on data -- it may
      * have been down while the rest of the cluster kept writing.  Hand it what
-     * it is missing rather than letting those rows quietly disappear.
+     * it is missing rather than letting those rows quietly disappear.  The
+     * same worker first reconciles this node's store with a new leader's,
+     * once per term, so that a partition's two histories converge.
      */
-    if (leader_behind)
+    if (leader_behind || unverified)
         pgbully_kv_offer_start(leader, leader_kv);
 
     PG_RETURN_INT64(cur);

@@ -195,14 +195,31 @@ typedef struct PgbShared
     int64           kv_reset_version;   /* version of the last kv_reset() seen */
 
     /*
+     * Reconciling the store after a change of leader (kv.c).  Each node's
+     * store follows the history of the leaders whose writes it holds, and
+     * after a partition two sides can hold different rows at the same
+     * versions.  kv_leader_synced_term is the term in which this node, as
+     * leader, last merged its peers' stores into its own;
+     * kv_reconciled_version is the version it took when that changed its
+     * store, which tells the followers to check theirs again.
+     * kv_verified_term is the term in which this node, as follower, last
+     * made its store match the leader's.
+     */
+    int64           kv_leader_synced_term;
+    int64           kv_reconciled_version;
+    int64           kv_verified_term;
+
+    /*
      * Replicated log bookkeeping, kept the same way: the entries live in
      * pgbully.log, these are the numbers the worker advertises.
      *
      * log_synced is the contiguous mark, as kv_synced is for the store.
-     * log_synced_term is the term in which this node, as leader, last pulled
-     * the entries it lacked from its peers.  Bully elects the highest id, not
-     * the most complete log, so a leader does that once per term before it
-     * appends anything.
+     * Bully elects the highest id, not the most complete log, so a leader
+     * pulls from each peer, once per term and before it pushes that peer
+     * anything, the entries that should replace or extend its own.
+     * log_synced_peers lists the peers it has done that with in
+     * log_synced_term.  log_verified_term is the term in which this node,
+     * as follower, last checked its log against the leader's.
      */
     int64           log_index;          /* highest entry index held here */
     int64           log_synced;         /* every entry up to this is here */
@@ -210,6 +227,9 @@ typedef struct PgbShared
     int64           leader_log_index;   /* last index the leader advertised */
     bool            log_seeded;         /* re-read from the table */
     int64           log_synced_term;
+    int32           log_nsynced_peers;
+    int32           log_synced_peers[PGBULLY_MAX_NODES];
+    int64           log_verified_term;
     int64           log_replicated;     /* entries a majority acknowledged */
     int64           log_errors;         /* refused appends, commits, applies */
     int64           leader_kv_version;  /* last version the leader advertised */
@@ -396,18 +416,25 @@ extern PgbRpcResult pgbully_send_kv_apply(const PgbPeer *peer,
 extern PgbRpcResult pgbully_fetch_kv_since(const PgbPeer *peer,
                                            int64 from_version,
                                            void **result_out);
+extern PgbRpcResult pgbully_send_kv_reconcile(const PgbPeer *peer,
+                                              int64 history_term,
+                                              int64 version,
+                                              int64 *leader_term);
 
 /*
  * Log replication, also run from ordinary backends.  pgbully_send_log_apply()
- * returns PGB_RPC_DECLINED if the peer refused the entry as coming from an
- * older term.  pgbully_fetch_log_since() hands back a PGresult of
+ * returns PGB_RPC_DECLINED if the peer refused the entry: as coming from an
+ * older term, or because the peer does not hold the entry before it at
+ * prev_term (-1 skips that check), or would have to give up a committed
+ * entry for it.  pgbully_fetch_log_since() hands back a PGresult of
  * (log_index, term, data, committed) the caller must PQclear().
  */
 extern PgbRpcResult pgbully_send_log_apply(const PgbPeer *peer,
                                            int64 log_index, int64 entry_term,
                                            const char *data,
                                            int64 commit_index,
-                                           int64 leader_term);
+                                           int64 leader_term,
+                                           int64 prev_term);
 extern PgbRpcResult pgbully_fetch_log_since(const PgbPeer *peer,
                                             int64 from_index,
                                             void **result_out);

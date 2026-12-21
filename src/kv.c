@@ -36,8 +36,9 @@
  *
  * What this is not: quorum-replicated.  A write is durable on the leader, and
  * kv_put() can report that a majority held it, but elections never look at
- * who holds what, so a partition can strand recent writes on the side that
- * loses the election.  Do not use it for anything that must not be
+ * who holds what.  After a partition the two sides' stores are reconciled,
+ * and the side whose rows carry the newer term wins, majority or not; see
+ * "Reconciling after a change of leader" below.  Do not use it for anything that must not be
  * lost.  It is meant for cluster-scoped configuration -- which node is
  * active, where a job should run -- that any node can read without a round
  * trip.
@@ -52,6 +53,7 @@
 
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_type.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -60,9 +62,11 @@
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
+#include "storage/lock.h"
 #include "storage/lwlock.h"
 #include "tcop/tcopprot.h"
 #include "utils/acl.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
@@ -92,6 +96,7 @@ PG_FUNCTION_INFO_V1(pgbully_rpc_kv_apply);
 PG_FUNCTION_INFO_V1(pgbully_rpc_kv_since);
 PG_FUNCTION_INFO_V1(pgbully_rpc_kv_stage);
 PG_FUNCTION_INFO_V1(pgbully_rpc_kv_discard);
+PG_FUNCTION_INFO_V1(pgbully_rpc_kv_reconcile);
 
 /* -------------------------------------------------------------------------
  * Helpers
@@ -372,6 +377,7 @@ typedef struct DeferredMarks
     int64       version;
     int64       synced;
     int64       reset;
+    int64       verified_term;  /* see verify_with_leader() */
 } DeferredMarks;
 
 static DeferredMarks deferred_marks;
@@ -398,6 +404,8 @@ marks_xact_callback(XactEvent event, void *arg)
                     PgbCtl->kv_synced = deferred_marks.synced;
                 if (deferred_marks.reset > PgbCtl->kv_reset_version)
                     PgbCtl->kv_reset_version = deferred_marks.reset;
+                if (deferred_marks.verified_term > PgbCtl->kv_verified_term)
+                    PgbCtl->kv_verified_term = deferred_marks.verified_term;
                 LWLockRelease(PgbCtl->lock);
             }
             forget_marks();
@@ -532,7 +540,9 @@ note_applied(int64 v, bool contiguous)
 
 /*
  * Write one row into pgbully.kv, keeping the newer version when a row is
- * already there.  Caller must be inside SPI.  Returns true if the row landed.
+ * already there.  At the same version, the row written at the higher term
+ * wins: two leaders on either side of a partition can number different
+ * writes alike.  Caller must be inside SPI.  Returns true if the row landed.
  */
 static bool
 store_row(const char *key, const char *value, bool deleted,
@@ -564,7 +574,8 @@ store_row(const char *key, const char *value, bool deleted,
         "        version = excluded.version,"
         "        term = excluded.term,"
         "        updated_at = excluded.updated_at"
-        "  WHERE excluded.version > k.version",
+        "  WHERE excluded.version > k.version"
+        "     OR (excluded.version = k.version AND excluded.term > k.term)",
         5, types, values, nulls, false, 0);
 
     if (rc != SPI_OK_INSERT && rc != SPI_OK_INSERT_RETURNING)
@@ -1260,6 +1271,325 @@ expire_pending(void)
                           2, types, values, NULL, false, 0);
 }
 
+/* -------------------------------------------------------------------------
+ * Reconciling after a change of leader
+ *
+ * Every write takes the next version from the leader's counter, so a store
+ * is a history: the writes of a run of leaders, in version order.  After a
+ * partition, the two sides' leaders have numbered different writes alike,
+ * and comparing versions alone cannot tell the two histories apart.  Terms
+ * can: a store's history term is the highest term of the rows it holds,
+ * and of two histories the one with the higher history term is the later
+ * leader's, and wins.  Rows are compared at the same version the same way;
+ * see store_row().
+ *
+ * Rows of the current term count too.  A leader may go on leading after a
+ * partition heals in the term it wrote in during the partition, and those
+ * writes are its side's history.  But a leader's writes in a term are also
+ * the latest of all, so a leader that wrote before reconciling would always
+ * win; it therefore reconciles before its first write in each term
+ * (reconcile_before_write()).
+ *
+ * Once per term, and before anything else, the members bring their stores
+ * into line:
+ *
+ *   - each follower asks the leader to reconcile (rpc_kv_reconcile()).  The
+ *     leader fetches the stores of the members it can reach and, if one has
+ *     a later history than its own, takes that store as its own: it drops
+ *     its rows that store does not hold, and takes that store's rows.  It
+ *     also takes the newer rows of members with the same history;
+ *
+ *   - the follower then fetches the leader's whole store and takes it as
+ *     its own the same way (verify_with_leader()).
+ *
+ * Rows written in the current term are never dropped: only the current
+ * leader writes them.  A dropped row is reported in the server log.  A
+ * leader that changes its store this way takes a version for it, a marker
+ * that tells followers which already checked their store in this term to
+ * check it again; see rpc_kv_since().
+ * ------------------------------------------------------------------------- */
+
+/* Advisory lock keys that serialize reconciliation on the leader. */
+#define KV_RECONCILE_KEY1   0x7067626C      /* "pgbl" */
+#define KV_RECONCILE_KEY2   3
+
+/* The highest version this node holds.  Caller must be inside SPI. */
+static int64
+spi_max_version(void)
+{
+    int64       v = 0;
+
+    if (SPI_execute("SELECT coalesce(max(version), 0) FROM pgbully.kv",
+                    false, 1) == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        bool        isnull;
+
+        v = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+                                        SPI_tuptable->tupdesc, 1, &isnull));
+    }
+    return v;
+}
+
+/* True if history (h1, v1) is later than (h2, v2). */
+static bool
+history_later(int64 h1, int64 v1, int64 h2, int64 v2)
+{
+    return h1 > h2 || (h1 == h2 && v1 > v2);
+}
+
+/*
+ * This node's history: the highest term, and the highest version, of the
+ * rows it holds.  Caller must be inside SPI.
+ */
+static void
+local_history(int64 *h, int64 *v)
+{
+    int         rc;
+
+    *h = 0;
+    *v = 0;
+    rc = SPI_execute("SELECT coalesce(max(term), 0),"
+                     "       coalesce(max(version), 0)"
+                     "  FROM pgbully.kv"
+                     " WHERE version > 0",
+                     false, 1);
+    if (rc == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        bool        isnull;
+
+        *h = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+                                         SPI_tuptable->tupdesc, 1, &isnull));
+        *v = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+                                         SPI_tuptable->tupdesc, 2, &isnull));
+    }
+}
+
+/* The same for rows fetched from a peer with pgbully_fetch_kv_since(). */
+static void
+fetched_history(PGresult *res, int64 *h, int64 *v)
+{
+    int         n = PQntuples(res);
+    int         i;
+
+    *h = 0;
+    *v = 0;
+    for (i = 0; i < n; i++)
+    {
+        int64       version = strtoll(PQgetvalue(res, i, 3), NULL, 10);
+        int64       term = strtoll(PQgetvalue(res, i, 4), NULL, 10);
+
+        if (PQgetvalue(res, i, 0)[0] == '\0' || version <= 0)
+            continue;
+        if (term > *h)
+            *h = term;
+        if (version > *v)
+            *v = version;
+    }
+}
+
+/*
+ * Take rows fetched from another node's whole store.  With adopt set, the
+ * store becomes this node's own: first every row of an earlier term than
+ * cur is dropped unless the other store holds the key at the same version
+ * or later, then the other store's rows are taken.  Otherwise the rows are
+ * only merged in, the newer version of each key winning.  Resets in the
+ * answer are applied first.
+ *
+ * Caller must be inside SPI.  Returns true if anything changed here, and
+ * sets *highest to the highest version in the answer.
+ */
+static bool
+take_store(PGresult *res, int64 cur, bool adopt, int32 from_node,
+           int64 *highest)
+{
+    int         n = PQntuples(res);
+    bool        changed = false;
+    int         i;
+
+    *highest = 0;
+
+    for (i = 0; i < n; i++)
+    {
+        int64       version = strtoll(PQgetvalue(res, i, 3), NULL, 10);
+
+        if (version > *highest)
+            *highest = version;
+        if (PQgetvalue(res, i, 0)[0] == '\0' &&
+            PQgetvalue(res, i, 2)[0] == 't' && !before_reset(version))
+        {
+            apply_reset(version);
+            changed = true;
+        }
+    }
+
+    if (adopt)
+    {
+        Datum      *keys = (Datum *) palloc(sizeof(Datum) * Max(n, 1));
+        Datum      *versions = (Datum *) palloc(sizeof(Datum) * Max(n, 1));
+        int         m = 0;
+        Oid         types[3] = {TEXTARRAYOID, INT8ARRAYOID, INT8OID};
+        Datum       args[3];
+        uint64      j;
+        int         rc;
+
+        for (i = 0; i < n; i++)
+        {
+            if (PQgetvalue(res, i, 0)[0] == '\0')
+                continue;
+            keys[m] = CStringGetTextDatum(PQgetvalue(res, i, 0));
+            versions[m] = Int64GetDatum(strtoll(PQgetvalue(res, i, 3), NULL, 10));
+            m++;
+        }
+        args[0] = PointerGetDatum(construct_array(keys, m, TEXTOID, -1, false,
+                                                  TYPALIGN_INT));
+        args[1] = PointerGetDatum(construct_array(versions, m, INT8OID, 8,
+                                                  FLOAT8PASSBYVAL,
+                                                  TYPALIGN_DOUBLE));
+        args[2] = Int64GetDatum(cur);
+
+        rc = SPI_execute_with_args(
+            "DELETE FROM pgbully.kv k"
+            " WHERE k.version > 0 AND k.term < $3"
+            "   AND NOT EXISTS (SELECT 1 FROM unnest($1, $2) AS s(key, version)"
+            "                    WHERE s.key = k.key AND s.version >= k.version)"
+            " RETURNING k.key, k.version, k.term",
+            3, types, args, NULL, false, 0);
+        if (rc == SPI_OK_DELETE_RETURNING)
+        {
+            for (j = 0; j < SPI_processed; j++)
+            {
+                char       *key = SPI_getvalue(SPI_tuptable->vals[j],
+                                               SPI_tuptable->tupdesc, 1);
+                char       *ver = SPI_getvalue(SPI_tuptable->vals[j],
+                                               SPI_tuptable->tupdesc, 2);
+                char       *trm = SPI_getvalue(SPI_tuptable->vals[j],
+                                               SPI_tuptable->tupdesc, 3);
+
+                ereport(LOG,
+                        (errmsg("pgbully: dropped key \"%s\" at version %s, "
+                                "term %s, which node %d does not hold",
+                                key ? key : "", ver ? ver : "?",
+                                trm ? trm : "?", from_node),
+                         errdetail("It was written on the losing side of a "
+                                   "partition, or by a deposed leader.")));
+            }
+            if (SPI_processed > 0)
+                changed = true;
+        }
+    }
+
+    for (i = 0; i < n; i++)
+    {
+        const char *key = PQgetvalue(res, i, 0);
+        int64       version = strtoll(PQgetvalue(res, i, 3), NULL, 10);
+
+        if (key[0] == '\0' || before_reset(version))
+            continue;
+        if (store_row(key,
+                      PQgetisnull(res, i, 1) ? NULL : PQgetvalue(res, i, 1),
+                      PQgetvalue(res, i, 2)[0] == 't', version,
+                      strtoll(PQgetvalue(res, i, 4), NULL, 10)))
+            changed = true;
+        settle_pending(key, version);
+    }
+
+    return changed;
+}
+
+/*
+ * As follower, make this node's store match the leader's, once per term:
+ * ask the leader to reconcile first, then take its whole store.  Caller must
+ * be inside SPI.  Returns false, changing nothing, if the leader could not
+ * be asked or no longer leads in our term.
+ */
+static bool
+verify_with_leader(const PgbPeer *leader_peer, int64 cur, int64 advertised)
+{
+    void       *raw = NULL;
+    PGresult   *res;
+    int64       h;
+    int64       v;
+    int64       leader_term;
+    int64       highest;
+    int64       held;
+    int64       settled;
+
+    local_history(&h, &v);
+    if (pgbully_send_kv_reconcile(leader_peer, h, v, &leader_term) != PGB_RPC_OK ||
+        leader_term != cur)
+        return false;
+
+    if (pgbully_fetch_kv_since(leader_peer, 0, &raw) != PGB_RPC_OK)
+        return false;
+    res = (PGresult *) raw;
+
+    (void) take_store(res, cur, true, leader_peer->node_id, &highest);
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    PgbCtl->repl_received += PQntuples(res);
+    LWLockRelease(PgbCtl->lock);
+    PQclear(res);
+
+    expire_pending();
+
+    /*
+     * This node now holds what the leader held, so it is synced as far as
+     * the leader had settled.  A version it held only for rows just dropped
+     * is no longer anything it holds: bring its counter back to what is
+     * here, or it would look ahead of the leader.
+     */
+    settled = Max(highest, advertised);
+    held = spi_max_version();
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    if (PgbCtl->kv_version > Max(held, settled))
+        PgbCtl->kv_version = Max(held, settled);
+    if (PgbCtl->kv_synced > settled)
+        PgbCtl->kv_synced = settled;
+    LWLockRelease(PgbCtl->lock);
+
+    raise_marks(0, settled, 0);
+    defer_marks(Max(held, settled), settled, 0);
+    deferred_marks.verified_term = Max(deferred_marks.verified_term, cur);
+
+    return true;
+}
+
+/*
+ * As leader, reconcile with the members before the first write of a term,
+ * if no follower has had it done yet: this node's writes in its own term
+ * would otherwise make its store the latest history whatever it held
+ * before.  Runs rpc_kv_reconcile() on this node over the loopback
+ * connection, in a transaction of its own.  If that fails the write goes
+ * ahead; a follower's request reconciles later.
+ */
+static void
+reconcile_before_write(void)
+{
+    PgbPeer     self;
+    bool        found = false;
+    int64       leader_term;
+    int         i;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    if (PgbCtl->kv_leader_synced_term != PgbCtl->term)
+    {
+        for (i = 0; i < PgbCtl->npeers; i++)
+        {
+            if (PgbCtl->peers[i].in_use &&
+                PgbCtl->peers[i].node_id == PgbCtl->my_node_id)
+            {
+                self = PgbCtl->peers[i];
+                found = true;
+                break;
+            }
+        }
+    }
+    LWLockRelease(PgbCtl->lock);
+
+    if (found)
+        (void) pgbully_send_kv_reconcile(&self, 0, 0, &leader_term);
+}
+
 /*
  * Pull whatever this node is missing from the leader.  Called before a read
  * on a follower that has seen the leader advertise a higher version, and, with
@@ -1285,9 +1615,15 @@ catch_up(bool force)
     int         n;
     int         i;
     int64       highest = 0;
+    int64       cur;
+    bool        verified;
+    bool        marker = false;
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     leader_id = PgbCtl->leader_id;
+    cur = PgbCtl->term;
+    verified = (PgbCtl->kv_verified_term == cur ||
+                deferred_marks.verified_term == cur);
     from = Max(PgbCtl->kv_synced, deferred_marks.synced);
     advertised = pgbully_advertised_current() ? PgbCtl->leader_kv_version : 0;
     if (leader_id != PGBULLY_NO_LEADER && leader_id != PgbCtl->my_node_id)
@@ -1305,7 +1641,25 @@ catch_up(bool force)
     }
     LWLockRelease(PgbCtl->lock);
 
-    if (!found || (!force && advertised <= from))
+    if (!found)
+        return;
+
+    /*
+     * The first catch-up from a leader in a new term checks the whole store
+     * against the leader's; see verify_with_leader().  Until that has
+     * worked, nothing is taken from the leader: this node's store may be
+     * the later history, which the leader has still to take.
+     */
+    if (!verified)
+    {
+        if (verify_with_leader(&leader_peer, cur, advertised))
+            ereport(DEBUG1,
+                    (errmsg("pgbully: checked the store against leader %d "
+                            "in term " INT64_FORMAT, leader_id, cur)));
+        return;
+    }
+
+    if (!force && advertised <= from)
         return;
 
     /*
@@ -1345,9 +1699,20 @@ catch_up(bool force)
         const char *value = PQgetisnull(res, i, 1) ? NULL : PQgetvalue(res, i, 1);
         bool        deleted = (PQgetvalue(res, i, 2)[0] == 't');
         int64       version = strtoll(PQgetvalue(res, i, 3), NULL, 10);
+        int64       term = strtoll(PQgetvalue(res, i, 4), NULL, 10);
 
+        /*
+         * The leader reconciled its store with its peers since `from`: check
+         * ours against it again.  The marker's version is not a row.
+         */
+        if (key[0] == '\0' && !deleted)
+        {
+            marker = true;
+            if (version == settled + 1)
+                settled = version;
+        }
         /* The leader sends a reset it made since `from` first, as a marker. */
-        if (key[0] == '\0' && deleted)
+        else if (key[0] == '\0' && deleted)
         {
             if (!before_reset(version))
                 apply_reset(version);
@@ -1359,7 +1724,7 @@ catch_up(bool force)
         {
             if (!before_reset(version))
             {
-                store_row(key, value, deleted, version, 0);
+                store_row(key, value, deleted, version, term);
                 settle_pending(key, version);
             }
             if (version == settled + 1)
@@ -1380,6 +1745,14 @@ catch_up(bool force)
     if (settled > from)
         raise_marks(0, settled, 0);
     defer_marks(highest, settled, 0);
+
+    if (marker)
+    {
+        LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+        PgbCtl->kv_verified_term = 0;
+        LWLockRelease(PgbCtl->lock);
+        deferred_marks.verified_term = 0;
+    }
 
     if (n > 0)
     {
@@ -1419,6 +1792,23 @@ kv_offer_to_leader(int32 leader_id, int64 leader_version)
 
     if (!pgbully_attach_shmem())
         return;
+
+    /*
+     * First, once per term, reconcile with the leader and make this node's
+     * store match its; see verify_with_leader().  That leaves this node
+     * ahead only by rows the leader really lacks.
+     */
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    found = (PgbCtl->kv_verified_term != PgbCtl->term);
+    LWLockRelease(PgbCtl->lock);
+    if (found)
+    {
+        SPI_connect();
+        ensure_seeded();
+        catch_up(true);
+        SPI_finish();
+        found = false;
+    }
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     ours = PgbCtl->kv_version;
@@ -1629,8 +2019,10 @@ freshen(void)
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     behind = (PgbCtl->state != PGB_LEADER &&
               pgbully_advertised_current() &&
-              PgbCtl->leader_kv_version > Max(PgbCtl->kv_synced,
-                                              deferred_marks.synced));
+              (PgbCtl->leader_kv_version > Max(PgbCtl->kv_synced,
+                                               deferred_marks.synced) ||
+               (PgbCtl->kv_verified_term != PgbCtl->term &&
+                deferred_marks.verified_term != PgbCtl->term)));
     LWLockRelease(PgbCtl->lock);
 
     /*
@@ -1688,6 +2080,8 @@ write_replicated(PgbCmdType type, const char *key, const char *value,
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     term = PgbCtl->term;
     LWLockRelease(PgbCtl->lock);
+
+    reconcile_before_write();
 
     cmd = pgbully_command_begin(type, 0, key);
 
@@ -1953,6 +2347,7 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
 
     require_shmem();
     require_leader("reset the store");
+    reconcile_before_write();
 
     cmd = pgbully_command_begin(PGB_CMD_KV_RESET, 0, NULL);
     PG_TRY();
@@ -2401,18 +2796,20 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
 }
 
 /*
- * rpc_kv_since(from_version) -> setof (key, value, deleted, version)
+ * rpc_kv_since(from_version) -> setof (key, value, deleted, version, term)
  *
  * Everything this node has applied after from_version, for a peer that is
- * catching up.
+ * catching up or a leader reconciling.  Two kinds of marker, with an empty
+ * key, come with the rows: a reset (deleted), and the version at which this
+ * node, as leader, last changed its store reconciling (not deleted).
  */
 Datum
 pgbully_rpc_kv_since(PG_FUNCTION_ARGS)
 {
     ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
     int64       from = PG_GETARG_INT64(0);
-    Oid         types[1] = {INT8OID};
-    Datum       args[1];
+    Oid         types[2] = {INT8OID, INT8OID};
+    Datum       args[2];
     uint64      i;
     int         rc;
 
@@ -2421,6 +2818,9 @@ pgbully_rpc_kv_since(PG_FUNCTION_ARGS)
     InitMaterializedSRF(fcinfo, 0);
 
     args[0] = Int64GetDatum(from);
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    args[1] = Int64GetDatum(PgbCtl->kv_reconciled_version);
+    LWLockRelease(PgbCtl->lock);
 
     SPI_connect();
     ensure_seeded();
@@ -2430,13 +2830,15 @@ pgbully_rpc_kv_since(PG_FUNCTION_ARGS)
      * taking the newer ones.  Every row still here is newer than the reset.
      */
     rc = SPI_execute_with_args(
-        "SELECT '', NULL::text, true, reset_version FROM pgbully.kv_state"
+        "SELECT '', NULL::text, true, reset_version, 0::bigint FROM pgbully.kv_state"
         " WHERE reset_version > $1"
         " UNION ALL "
-        "SELECT key, value, deleted, version FROM pgbully.kv"
+        "SELECT '', NULL::text, false, $2, 0::bigint WHERE $2 > $1"
+        " UNION ALL "
+        "SELECT key, value, deleted, version, term FROM pgbully.kv"
         " WHERE version > $1"
         " ORDER BY 4",
-        1, types, args, NULL, true, 0);
+        2, types, args, NULL, true, 0);
 
     if (rc == SPI_OK_SELECT)
     {
@@ -2444,12 +2846,12 @@ pgbully_rpc_kv_since(PG_FUNCTION_ARGS)
         {
             HeapTuple   tup = SPI_tuptable->vals[i];
             TupleDesc   desc = SPI_tuptable->tupdesc;
-            Datum       values[4];
-            bool        nulls[4];
+            Datum       values[5];
+            bool        nulls[5];
             bool        isnull;
             int         c;
 
-            for (c = 0; c < 4; c++)
+            for (c = 0; c < 5; c++)
             {
                 Datum       d = SPI_getbinval(tup, desc, c + 1, &isnull);
 
@@ -2474,6 +2876,165 @@ pgbully_rpc_kv_since(PG_FUNCTION_ARGS)
     SPI_finish();
 
     return (Datum) 0;
+}
+
+/*
+ * rpc_kv_reconcile(history_term, version, sender_id) -> bigint
+ *
+ * A follower asking the leader, at the start of a term, to bring the
+ * members' stores into its own before the follower takes the leader's; see
+ * "Reconciling after a change of leader" above.  Done once per term, and
+ * again when the caller's history (history_term, version) is later than
+ * the leader's: a member that was out of reach the first time.  Runs in the
+ * call's own transaction.  Returns the leader's term, or NULL if this node
+ * does not lead or the sender is not a member.
+ */
+Datum
+pgbully_rpc_kv_reconcile(PG_FUNCTION_ARGS)
+{
+    int64       caller_h = PG_GETARG_INT64(0);
+    int64       caller_v = PG_GETARG_INT64(1);
+    int32       sender_id = (PG_NARGS() > 2) ? PG_GETARG_INT32(2) : 0;
+    PgbPeer     peers[PGBULLY_MAX_NODES];
+    int         npeers;
+    int32       my_id;
+    int64       cur;
+    int64       synced_term;
+    LOCKTAG     tag;
+
+    require_shmem();
+
+    if (pgbully_sender_refused(sender_id, "a reconcile request") || !is_leader())
+        PG_RETURN_NULL();
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    cur = PgbCtl->term;
+    my_id = PgbCtl->my_node_id;
+    npeers = PgbCtl->npeers;
+    memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);
+    LWLockRelease(PgbCtl->lock);
+
+    /*
+     * One at a time, and held until this transaction commits, so that the
+     * next caller sees the store as this one leaves it.
+     */
+    SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, KV_RECONCILE_KEY1,
+                         KV_RECONCILE_KEY2, 2);
+    (void) LockAcquire(&tag, ExclusiveLock, false, false);
+
+    {
+        int64       h;
+        int64       v;
+        char        timeout[64];
+
+        SPI_connect();
+        ensure_seeded();
+
+        /*
+         * The caller may be this node's own backend, holding locks on rows
+         * this would change and waiting for the answer.  Give up rather
+         * than wait for them forever.
+         */
+        snprintf(timeout, sizeof(timeout), "SET LOCAL lock_timeout = %d",
+                 Max(pgbully_connect_timeout_ms, 1));
+        SPI_execute(timeout, false, 0);
+
+        local_history(&h, &v);
+
+        LWLockAcquire(PgbCtl->lock, LW_SHARED);
+        synced_term = PgbCtl->kv_leader_synced_term;
+        LWLockRelease(PgbCtl->lock);
+
+        if (synced_term != cur || history_later(caller_h, caller_v, h, v))
+        {
+            PGresult   *res[PGBULLY_MAX_NODES];
+            int64       ph[PGBULLY_MAX_NODES];
+            int64       pv[PGBULLY_MAX_NODES];
+            int         best = -1;
+            int64       final_h = h;
+            bool        changed = false;
+            int64       highest = 0;
+            int         i;
+
+            /*
+             * Fetch every member that answered the last heartbeat, and the
+             * caller, which plainly can be reached.  Waiting out a dead
+             * member's connection timeout would hold up the caller.
+             */
+            for (i = 0; i < npeers; i++)
+            {
+                void       *raw = NULL;
+
+                res[i] = NULL;
+                if (!peers[i].in_use || peers[i].node_id == my_id ||
+                    (!peers[i].reachable && peers[i].node_id != sender_id))
+                    continue;
+                CHECK_FOR_INTERRUPTS();
+                if (pgbully_fetch_kv_since(&peers[i], 0, &raw) != PGB_RPC_OK)
+                    continue;
+                res[i] = (PGresult *) raw;
+                fetched_history(res[i], &ph[i], &pv[i]);
+                if (best < 0 || history_later(ph[i], pv[i], ph[best], pv[best]))
+                    best = i;
+            }
+
+            /* A member with a later history: its store becomes ours. */
+            if (best >= 0 && ph[best] > h)
+            {
+                int64       top;
+
+                ereport(LOG,
+                        (errmsg("pgbully: taking the store of node %d, written "
+                                "up to term " INT64_FORMAT ", over this node's, "
+                                "written up to term " INT64_FORMAT,
+                                peers[best].node_id, ph[best], h)));
+                changed |= take_store(res[best], cur, true,
+                                      peers[best].node_id, &top);
+                highest = Max(highest, top);
+                final_h = ph[best];
+            }
+
+            /* Members with the same history may hold rows we lack. */
+            for (i = 0; i < npeers; i++)
+            {
+                int64       top;
+
+                if (res[i] == NULL)
+                    continue;
+                if (ph[i] == final_h && !(i == best && final_h != h))
+                {
+                    changed |= take_store(res[i], cur, false,
+                                          peers[i].node_id, &top);
+                    highest = Max(highest, top);
+                }
+                PQclear(res[i]);
+            }
+
+            /*
+             * The leader numbers the writes, so its counter must pass every
+             * version it now holds.  Its own versions have no holes.
+             */
+            if (highest > 0)
+                note_applied(highest, true);
+
+            LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+            PgbCtl->kv_leader_synced_term = cur;
+            LWLockRelease(PgbCtl->lock);
+
+            /* Tell the followers that checked already to check again. */
+            if (changed)
+            {
+                int64       marker = next_version();
+
+                LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+                PgbCtl->kv_reconciled_version = marker;
+                LWLockRelease(PgbCtl->lock);
+            }
+        }
+        SPI_finish();
+    }
+
+    PG_RETURN_INT64(cur);
 }
 
 /*

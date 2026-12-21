@@ -20,14 +20,17 @@
  *   replication  the appending backend then pushes the entry to every
  *                reachable peer.  A peer refuses an entry from a sender
  *                whose term is older than its own, so a deposed leader cannot
- *                write through it, and where it already holds a different
- *                entry at the same index it keeps the one with the higher
- *                term.
+ *                write through it.  A peer takes an entry only if it holds
+ *                the leader's entry just before it, so a peer that takes an
+ *                entry holds the leader's log up to it; a different entry
+ *                at the same index is replaced, with everything after it.
+ *                A peer that lacks the entry before is sent what it lacks.
  *
- *   commit       an entry is committed once a majority of the configured
- *                nodes, the leader included, holds it.  Followers learn the
- *                leader's commit index with every entry pushed to them and
- *                with every catch-up.
+ *   commit       an entry of the current term is committed once a majority
+ *                of the configured nodes, the leader included, holds it,
+ *                and every entry before it with it, as in Raft.  Followers
+ *                learn the leader's commit index with every entry pushed to
+ *                them and with every catch-up.
  *
  *   catch-up     the leader advertises its last index on every heartbeat;
  *                a follower that is behind pulls what it missed before
@@ -37,16 +40,18 @@
  *                after later pushes arrived.
  *
  *   new leaders  Bully elects the highest reachable id, not the node with
- *                the longest log, so before its first append in a term a
- *                leader pulls every entry it lacks from its reachable peers.
- *                Without that, a node that was down while entries were
- *                committed could win the election on its id and overwrite
- *                them.
+ *                the longest log, so in each term, before it pushes a peer
+ *                anything, a leader compares the peer's log with its own and
+ *                takes the peer's entries where they win: a committed entry
+ *                over one that is not, otherwise the higher term.  Without
+ *                that, a node that was down while entries were committed, or
+ *                that was cut off in a partition, could win the election on
+ *                its id and overwrite them.
  *
  * What this is not: a consensus log.  Commit needs a majority to hold an
  * entry, but leadership is still decided by id, so a partition can elect a
- * leader on each side, and an entry that only the losing side committed is
- * replaced when the partition heals.  It suits ordered, cluster-scoped
+ * leader on each side.  When it heals, the committed entries win and the
+ * entries only a minority held may be replaced.  It suits ordered, cluster-scoped
  * events; it does not replace a consensus system for data that must never
  * be lost.
  *
@@ -395,6 +400,143 @@ log_mark_committed(int64 upto)
                           1, types, values, NULL, false, 0);
 }
 
+/*
+ * Which of two entries at the same index wins: a committed entry over one
+ * that is not, since a majority holds it; otherwise the one written at the
+ * higher term.
+ */
+static bool
+log_entry_beats(int64 term_a, bool committed_a, int64 term_b, bool committed_b)
+{
+    if (committed_a != committed_b)
+        return committed_a;
+    return term_a > term_b;
+}
+
+/*
+ * The entry this node holds at idx: false if none.  Caller must be inside
+ * SPI.
+ */
+static bool
+log_local_entry(int64 idx, int64 *term, bool *committed)
+{
+    Oid         types[1] = {INT8OID};
+    Datum       args[1];
+    int         rc;
+
+    args[0] = Int64GetDatum(idx);
+    rc = SPI_execute_with_args("SELECT term, committed FROM pgbully.log"
+                               " WHERE log_index = $1",
+                               1, types, args, NULL, false, 1);
+    if (rc == SPI_OK_SELECT && SPI_processed == 1)
+    {
+        bool        isnull;
+
+        *term = DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+                                            SPI_tuptable->tupdesc, 1, &isnull));
+        *committed = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+                                                SPI_tuptable->tupdesc, 2,
+                                                &isnull));
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Lower the shared marks to what the table now holds, after entries were
+ * removed.  Only ever lowers: raising is left to the usual paths, which wait
+ * for the transaction to commit where they have to.  Caller must be inside
+ * SPI.
+ */
+static void
+log_lower_marks(void)
+{
+    int64       last;
+    int64       synced;
+
+    last = spi_int64("SELECT coalesce(max(log_index), 0) FROM pgbully.log",
+                     0, NULL, NULL);
+    synced = contiguous_index();
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    if (last < PgbCtl->log_index)
+        PgbCtl->log_index = last;
+    if (synced < PgbCtl->log_synced)
+        PgbCtl->log_synced = synced;
+    LWLockRelease(PgbCtl->lock);
+
+    if (last < deferred_log.index)
+        deferred_log.index = last;
+    if (synced < deferred_log.synced)
+        deferred_log.synced = synced;
+}
+
+/*
+ * Store an entry sent by the leader, which decides what the log holds.
+ *
+ * The entry is taken only if this node already holds the leader's entry
+ * just before it, at prev_term (-1 skips the check), so that a node that
+ * takes an entry holds the same log as the leader up to it: that is what
+ * lets it mark entries committed by the leader's commit index, and what lets
+ * the leader count it towards a majority.  Where this node holds a different
+ * entry at the same index, the leader's replaces it, and everything after it
+ * goes too: it belongs to a history the leader does not share.  A committed
+ * entry is never given up for one that is not.
+ *
+ * Caller must be inside SPI.  Returns false if the entry was refused;
+ * *truncated is set if entries were removed.
+ */
+static bool
+log_store_from_leader(int64 idx, int64 term, const char *data,
+                      bool committed, int64 prev_term, bool *truncated)
+{
+    int64       have_term;
+    bool        have_committed;
+
+    *truncated = false;
+
+    if (prev_term >= 0 && idx > 1)
+    {
+        int64       t;
+        bool        c;
+
+        if (!log_local_entry(idx - 1, &t, &c) || t != prev_term)
+            return false;
+    }
+
+    if (log_local_entry(idx, &have_term, &have_committed) &&
+        have_term != term)
+    {
+        Oid         types[1] = {INT8OID};
+        Datum       args[1];
+
+        if (have_committed && !committed)
+        {
+            ereport(LOG,
+                    (errmsg("pgbully: keeping committed log entry " INT64_FORMAT
+                            " of term " INT64_FORMAT ", not replacing it with "
+                            "an uncommitted entry of term " INT64_FORMAT,
+                            idx, have_term, term)));
+            return false;
+        }
+
+        args[0] = Int64GetDatum(idx);
+        SPI_execute_with_args("DELETE FROM pgbully.log WHERE log_index >= $1",
+                              1, types, args, NULL, false, 0);
+        ereport(LOG,
+                (errmsg("pgbully: replaced log entry " INT64_FORMAT " of term "
+                        INT64_FORMAT " and every entry after it with the "
+                        "leader's entry of term " INT64_FORMAT,
+                        idx, have_term, term),
+                 errdetail("The replaced entries were written on the losing "
+                           "side of a partition, or by a deposed leader.")));
+        *truncated = true;
+    }
+
+    (void) log_store(idx, term, data, committed);
+    return true;
+}
+
 /* Members of the cluster, this node included. */
 static int
 cluster_size(void)
@@ -442,14 +584,21 @@ copy_peers(PgbPeer *peers, PgbPeer *self, bool *have_self, int64 *term)
 
 /*
  * Store an entry on this node in a transaction of its own, through the same
- * rpc_log_apply() the peers run.  Raises if it cannot.
+ * rpc_log_apply() the peers run.  Returns false if this node refused it (see
+ * log_store_from_leader()); raises if it cannot reach itself.
  */
-static void
+static bool
 store_on_self(const PgbPeer *self, int64 idx, int64 entry_term,
-              const char *data, int64 commit_index, int64 term)
+              const char *data, int64 commit_index, int64 term,
+              int64 prev_term)
 {
-    if (pgbully_send_log_apply(self, idx, entry_term, data, commit_index,
-                               term) != PGB_RPC_OK)
+    PgbRpcResult rc;
+
+    rc = pgbully_send_log_apply(self, idx, entry_term, data, commit_index,
+                                term, prev_term);
+    if (rc == PGB_RPC_DECLINED)
+        return false;
+    if (rc != PGB_RPC_OK)
         ereport(ERROR,
                 (errcode(ERRCODE_CONNECTION_FAILURE),
                  errmsg("pgbully: could not store log entry " INT64_FORMAT
@@ -457,70 +606,344 @@ store_on_self(const PgbPeer *self, int64 idx, int64 entry_term,
                  errdetail("The leader stores its own entries over a loopback "
                            "connection to its pgbully.nodes address, "
                            "\"%s\".", self->conninfo)));
+    return true;
 }
 
 /*
- * As leader, pull the entries this node lacks from every reachable peer,
- * once per term.  Caller holds the append lock.
+ * Has this node, as leader in term, already pulled from node_id?
  */
-static void
-log_leader_sync(const PgbPeer *self, PgbPeer *peers, int npeers, int64 term)
+static bool
+log_peer_synced(int32 node_id, int64 term)
 {
-    int64       synced_term;
-    int64       from;
+    bool        done = false;
     int         i;
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
-    synced_term = PgbCtl->log_synced_term;
-    from = PgbCtl->log_synced;
+    if (PgbCtl->log_synced_term == term)
+    {
+        for (i = 0; i < PgbCtl->log_nsynced_peers; i++)
+            if (PgbCtl->log_synced_peers[i] == node_id)
+                done = true;
+    }
     LWLockRelease(PgbCtl->lock);
 
-    if (synced_term == term)
-        return;
+    return done;
+}
+
+static void
+log_note_peer_synced(int32 node_id, int64 term)
+{
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    if (PgbCtl->log_synced_term != term)
+    {
+        PgbCtl->log_synced_term = term;
+        PgbCtl->log_nsynced_peers = 0;
+    }
+    if (PgbCtl->log_nsynced_peers < PGBULLY_MAX_NODES)
+        PgbCtl->log_synced_peers[PgbCtl->log_nsynced_peers++] = node_id;
+    LWLockRelease(PgbCtl->lock);
+}
+
+/* Index of the row for log index idx in a fetched result, or -1. */
+static int
+row_for_index(PGresult *res, int64 idx)
+{
+    int         n = PQntuples(res);
+    int         r;
+
+    for (r = 0; r < n; r++)
+        if (strtoll(PQgetvalue(res, r, 0), NULL, 10) == idx)
+            return r;
+    return -1;
+}
+
+/*
+ * As leader, take from one peer the entries that should replace or extend
+ * this node's own.  Caller holds the append lock.  Returns false if the peer
+ * could not be reached.
+ *
+ * Both logs are read from this node's commit index on: everything up to it
+ * is held by a majority, and so by every log that could win.  Walking up
+ * from there, the first index where the two differ decides: if the peer's
+ * entry wins there (log_entry_beats()), the peer's entries from that index
+ * on replace this node's; if this node's wins, the rest of the peer's log is
+ * a losing history and is ignored.  Where this node has no entry, the
+ * peer's fills the gap.  This node's own log is read through the loopback
+ * connection, so the caller's snapshot does not matter.
+ */
+static bool
+log_sync_from_peer(const PgbPeer *self, const PgbPeer *peer, int64 term)
+{
+    void       *raw = NULL;
+    PGresult   *theirs;
+    PGresult   *ours;
+    int64       base;
+    int64       prev_term = 0;
+    int64       idx;
+    bool        diverged = false;
+    int         taken = 0;
+    int         n;
+    int         r;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    base = PgbCtl->log_commit_index;
+    LWLockRelease(PgbCtl->lock);
+
+    /* From base - 1, so that both answers start with the entry at base. */
+    if (pgbully_fetch_log_since(peer, base > 0 ? base - 1 : 0, &raw) != PGB_RPC_OK)
+        return false;
+    theirs = (PGresult *) raw;
+
+    if (pgbully_fetch_log_since(self, base > 0 ? base - 1 : 0, &raw) != PGB_RPC_OK)
+    {
+        PQclear(theirs);
+        ereport(ERROR,
+                (errcode(ERRCODE_CONNECTION_FAILURE),
+                 errmsg("pgbully: could not read this node's log"),
+                 errdetail("The leader reads its own log over a loopback "
+                           "connection to its pgbully.nodes address, "
+                           "\"%s\".", self->conninfo)));
+    }
+    ours = (PGresult *) raw;
+
+    if (base > 0)
+    {
+        int         t = row_for_index(theirs, base);
+        int         o = row_for_index(ours, base);
+
+        /*
+         * A peer that does not hold our committed entry at base is behind;
+         * one that holds a different one has nothing we could take safely.
+         */
+        if (t < 0 || o < 0 ||
+            strcmp(PQgetvalue(theirs, t, 1), PQgetvalue(ours, o, 1)) != 0)
+        {
+            PQclear(theirs);
+            PQclear(ours);
+            return true;
+        }
+        prev_term = strtoll(PQgetvalue(ours, o, 1), NULL, 10);
+    }
+
+    n = PQntuples(theirs);
+    idx = base + 1;
+    for (r = 0; r < n; r++)
+    {
+        int64       pidx = strtoll(PQgetvalue(theirs, r, 0), NULL, 10);
+        int64       pterm = strtoll(PQgetvalue(theirs, r, 1), NULL, 10);
+        bool        pcomm = (PQgetvalue(theirs, r, 3)[0] == 't');
+        int         o;
+
+        if (pidx < idx)
+            continue;
+        if (pidx != idx)
+            break;              /* a hole in the peer's log */
+
+        CHECK_FOR_INTERRUPTS();
+
+        o = diverged ? -1 : row_for_index(ours, idx);
+        if (o >= 0)
+        {
+            int64       oterm = strtoll(PQgetvalue(ours, o, 1), NULL, 10);
+            bool        ocomm = (PQgetvalue(ours, o, 3)[0] == 't');
+
+            if (oterm == pterm)
+            {
+                prev_term = pterm;
+                idx++;
+                continue;
+            }
+            if (!log_entry_beats(pterm, pcomm, oterm, ocomm))
+                break;          /* ours wins; the rest of theirs loses */
+        }
+
+        if (!store_on_self(self, idx, pterm, PQgetvalue(theirs, r, 2),
+                           pcomm ? idx : 0, term, prev_term))
+            break;
+        /* Storing over a different entry dropped everything after it. */
+        if (o >= 0)
+            diverged = true;
+        taken++;
+        prev_term = pterm;
+        idx++;
+    }
+
+    PQclear(theirs);
+    PQclear(ours);
+
+    if (taken > 0)
+        ereport(LOG,
+                (errmsg("pgbully: took %d log entr%s from node %d in term "
+                        INT64_FORMAT,
+                        taken, taken == 1 ? "y" : "ies", peer->node_id, term)));
+    return true;
+}
+
+/*
+ * As leader, pull from every reachable peer not yet pulled from in this
+ * term.  Caller holds the append lock.  synced[i] is set for each peer that
+ * has been pulled from in this term, now or earlier.
+ */
+static void
+log_leader_sync(const PgbPeer *self, PgbPeer *peers, int npeers, int64 term,
+                bool *synced)
+{
+    int         i;
 
     for (i = 0; i < npeers; i++)
     {
-        void       *raw = NULL;
-        PGresult   *res;
-        int         n;
-        int         r;
-
+        synced[i] = false;
         if (!peers[i].in_use || peers[i].node_id == self->node_id)
             continue;
 
         CHECK_FOR_INTERRUPTS();
 
-        if (pgbully_fetch_log_since(&peers[i], from, &raw) != PGB_RPC_OK)
-            continue;
-
-        res = (PGresult *) raw;
-        n = PQntuples(res);
-        for (r = 0; r < n; r++)
+        if (log_peer_synced(peers[i].node_id, term))
+            synced[i] = true;
+        else if (log_sync_from_peer(self, &peers[i], term))
         {
-            int64       idx = strtoll(PQgetvalue(res, r, 0), NULL, 10);
-            int64       et = strtoll(PQgetvalue(res, r, 1), NULL, 10);
-            bool        comm = (PQgetvalue(res, r, 3)[0] == 't');
-
-            store_on_self(self, idx, et, PQgetvalue(res, r, 2),
-                          comm ? idx : 0, term);
+            log_note_peer_synced(peers[i].node_id, term);
+            synced[i] = true;
         }
-        PQclear(res);
-
-        if (n > 0)
-            ereport(LOG,
-                    (errmsg("pgbully: took %d log entr%s from node %d before "
-                            "appending in term " INT64_FORMAT,
-                            n, n == 1 ? "y" : "ies", peers[i].node_id, term)));
     }
+}
 
-    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
-    PgbCtl->log_synced_term = term;
+/* The term of this node's entry at idx, read over the loopback; 0 if none. */
+static int64
+self_entry_term(const PgbPeer *self, int64 idx)
+{
+    void       *raw = NULL;
+    PGresult   *res;
+    int64       t = 0;
+    int         r;
+
+    if (idx <= 0)
+        return 0;
+    if (pgbully_fetch_log_since(self, idx - 1, &raw) != PGB_RPC_OK)
+        ereport(ERROR,
+                (errcode(ERRCODE_CONNECTION_FAILURE),
+                 errmsg("pgbully: could not read this node's log"),
+                 errdetail("The leader reads its own log over a loopback "
+                           "connection to its pgbully.nodes address, "
+                           "\"%s\".", self->conninfo)));
+    res = (PGresult *) raw;
+    r = row_for_index(res, idx);
+    if (r >= 0)
+        t = strtoll(PQgetvalue(res, r, 1), NULL, 10);
+    PQclear(res);
+    return t;
+}
+
+/*
+ * As leader, bring a peer that refused an entry up to this node's log, up to
+ * upto: the peer lacked the entry before it, or held a different one.  Both
+ * logs are read from this node's commit index on (from the start, if the
+ * peer does not hold even that), and this node's entries are sent from the
+ * first index where the two differ.  Returns true if the peer took them all.
+ */
+static bool
+log_repair_peer(const PgbPeer *self, const PgbPeer *peer, int64 upto,
+                int64 commit_index, int64 term)
+{
+    int64       from;
+    int         attempt;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    from = PgbCtl->log_commit_index;
     LWLockRelease(PgbCtl->lock);
+    from = from > 0 ? from - 1 : 0;
+
+    for (attempt = 0; attempt < 2; attempt++)
+    {
+        void       *raw = NULL;
+        PGresult   *theirs;
+        PGresult   *ours;
+        int64       prev_term = 0;
+        int64       i;
+        bool        ok = true;
+
+        if (pgbully_fetch_log_since(peer, from, &raw) != PGB_RPC_OK)
+            return false;
+        theirs = (PGresult *) raw;
+        if (pgbully_fetch_log_since(self, from, &raw) != PGB_RPC_OK)
+        {
+            PQclear(theirs);
+            return false;
+        }
+        ours = (PGresult *) raw;
+
+        /* Everything up to from has to match already, or start again at 0. */
+        if (from > 0)
+        {
+            int         t = row_for_index(theirs, from);
+            int         o = row_for_index(ours, from);
+
+            if (t < 0 || o < 0 ||
+                strcmp(PQgetvalue(theirs, t, 1), PQgetvalue(ours, o, 1)) != 0)
+            {
+                PQclear(theirs);
+                PQclear(ours);
+                from = 0;
+                continue;
+            }
+            prev_term = strtoll(PQgetvalue(ours, o, 1), NULL, 10);
+        }
+
+        for (i = from + 1; i <= upto && ok; i++)
+        {
+            int         o = row_for_index(ours, i);
+            int         t = row_for_index(theirs, i);
+            int64       oterm;
+
+            if (o < 0)
+            {
+                ok = false;     /* our own log has a hole: give up */
+                break;
+            }
+            oterm = strtoll(PQgetvalue(ours, o, 1), NULL, 10);
+
+            if (t < 0 || strtoll(PQgetvalue(theirs, t, 1), NULL, 10) != oterm)
+            {
+                CHECK_FOR_INTERRUPTS();
+                ok = (pgbully_send_log_apply(peer, i, oterm,
+                                             PQgetvalue(ours, o, 2),
+                                             commit_index, term,
+                                             prev_term) == PGB_RPC_OK);
+                /* Taking a different entry dropped the rest of theirs. */
+                if (ok && t >= 0)
+                {
+                    PQclear(theirs);
+                    theirs = PQmakeEmptyPGresult(NULL, PGRES_TUPLES_OK);
+                }
+            }
+            prev_term = oterm;
+        }
+
+        PQclear(theirs);
+        PQclear(ours);
+        return ok;
+    }
+    return false;
+}
+
+/* Take the append lock, a session-level lock released by hand. */
+static void
+log_lock_appends(LOCKTAG *tag)
+{
+    SET_LOCKTAG_ADVISORY(*tag, MyDatabaseId, LOG_LOCK_KEY1, LOG_LOCK_KEY2, 2);
+    (void) LockAcquire(tag, ExclusiveLock, true, false);
 }
 
 /*
  * Append an entry on the leader and replicate it.  Returns whether a
  * majority holds it, in which case it is committed.
+ *
+ * Only an entry of the current term is committed by counting the peers that
+ * hold it, as in Raft: a peer that takes an entry holds the leader's log up
+ * to it (see log_store_from_leader()), so a majority holding a current-term
+ * entry holds everything before it too, and no later leader can win with a
+ * log that lacks it.  An entry log_append() writes under an older term is
+ * committed by the next current-term entry after it.
  */
 static bool
 append_entry(int64 entry_term, const char *data)
@@ -549,41 +972,60 @@ append_entry(int64 entry_term, const char *data)
      * A session-level lock, so it is released here and not held until the
      * caller commits; an error has to release it by hand.
      */
-    SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, LOG_LOCK_KEY1, LOG_LOCK_KEY2, 2);
-    (void) LockAcquire(&tag, ExclusiveLock, true, false);
+    log_lock_appends(&tag);
 
     PG_TRY();
     {
+        bool        synced[PGBULLY_MAX_NODES];
         int64       idx;
+        int64       prev_term;
         int64       commit_index;
         int         acked = 0;
         int         i;
 
-        log_leader_sync(&self, peers, npeers, term);
+        log_leader_sync(&self, peers, npeers, term, synced);
 
         LWLockAcquire(PgbCtl->lock, LW_SHARED);
         idx = PgbCtl->log_index + 1;
         commit_index = PgbCtl->log_commit_index;
         LWLockRelease(PgbCtl->lock);
 
-        store_on_self(&self, idx, entry_term, data, commit_index, term);
+        prev_term = self_entry_term(&self, idx - 1);
+        if (!store_on_self(&self, idx, entry_term, data, commit_index, term,
+                           prev_term))
+            ereport(ERROR,
+                    (errcode(ERRCODE_INTERNAL_ERROR),
+                     errmsg("pgbully: could not append log entry " INT64_FORMAT,
+                            idx)));
 
+        /*
+         * A peer that could not be pulled from in this term is not pushed
+         * to: it was unreachable a moment ago, and its log has not been
+         * checked for entries that should win over ours.
+         */
         for (i = 0; i < npeers; i++)
         {
-            if (!peers[i].in_use || peers[i].node_id == self.node_id)
+            PgbRpcResult rc;
+
+            if (!synced[i])
                 continue;
 
             CHECK_FOR_INTERRUPTS();
 
-            if (pgbully_send_log_apply(&peers[i], idx, entry_term, data,
-                                       commit_index, term) == PGB_RPC_OK)
+            rc = pgbully_send_log_apply(&peers[i], idx, entry_term, data,
+                                        commit_index, term, prev_term);
+            if (rc == PGB_RPC_DECLINED &&
+                log_repair_peer(&self, &peers[i], idx, commit_index, term))
+                rc = PGB_RPC_OK;
+            if (rc == PGB_RPC_OK)
                 acked++;
         }
 
-        if (acked + 1 >= cluster_size() / 2 + 1)
+        if (entry_term == term && acked + 1 >= cluster_size() / 2 + 1)
         {
             /* Mark it committed here too, again in its own transaction. */
-            store_on_self(&self, idx, entry_term, data, idx, term);
+            (void) store_on_self(&self, idx, entry_term, data, idx, term,
+                                 prev_term);
 
             /*
              * Tell the peers it is committed, so their copies say so without
@@ -592,11 +1034,11 @@ append_entry(int64 entry_term, const char *data)
              */
             for (i = 0; i < npeers; i++)
             {
-                if (!peers[i].in_use || peers[i].node_id == self.node_id)
+                if (!synced[i])
                     continue;
                 CHECK_FOR_INTERRUPTS();
                 (void) pgbully_send_log_apply(&peers[i], idx, entry_term, data,
-                                              idx, term);
+                                              idx, term, prev_term);
             }
 
             LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
@@ -617,6 +1059,46 @@ append_entry(int64 entry_term, const char *data)
     return committed;
 }
 
+/*
+ * As leader, pull from the peers now, without appending: what the first
+ * append in a term would do.  Returns false if this node cannot reach
+ * itself.
+ */
+static bool
+log_leader_sync_now(void)
+{
+    PgbPeer     peers[PGBULLY_MAX_NODES];
+    PgbPeer     self;
+    bool        have_self;
+    bool        synced[PGBULLY_MAX_NODES];
+    int         npeers;
+    int64       term;
+    LOCKTAG     tag;
+
+    npeers = copy_peers(peers, &self, &have_self, &term);
+    if (!have_self)
+        return false;
+
+    SPI_connect();
+    log_ensure_seeded();
+    SPI_finish();
+
+    log_lock_appends(&tag);
+    PG_TRY();
+    {
+        log_leader_sync(&self, peers, npeers, term, synced);
+    }
+    PG_CATCH();
+    {
+        LockRelease(&tag, ExclusiveLock, true);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    LockRelease(&tag, ExclusiveLock, true);
+
+    return true;
+}
+
 /* True if the current role may write pgbully.log; see may_write_store(). */
 static bool
 may_write_log(void)
@@ -626,7 +1108,7 @@ may_write_log(void)
     if (!OidIsValid(rel))
         return false;
     return pg_class_aclcheck(rel, GetUserId(),
-                             ACL_INSERT | ACL_UPDATE) == ACLCHECK_OK;
+                             ACL_INSERT | ACL_UPDATE | ACL_DELETE) == ACLCHECK_OK;
 }
 
 /*
@@ -648,6 +1130,10 @@ log_catch_up(void)
     int64       highest = 0;
     int64       committed = 0;
     int64       synced;
+    int64       prev_term;
+    int64       our_term;
+    bool        complete = true;
+    bool        truncated = false;
     int         n;
     int         i;
 
@@ -674,24 +1160,99 @@ log_catch_up(void)
     if (!found)
         return false;
 
-    if (pgbully_fetch_log_since(&leader_peer, from, &raw) != PGB_RPC_OK)
-        return false;
+    /*
+     * Ask from the entry at from on, to check that this node holds the
+     * leader's entry there: then everything up to it matches, and the rest
+     * can be taken in order.  If it does not, the logs part earlier, and the
+     * whole of the leader's log is fetched instead.
+     */
+    for (;;)
+    {
+        int64       t;
+        bool        c;
 
-    res = (PGresult *) raw;
+        if (pgbully_fetch_log_since(&leader_peer, from > 0 ? from - 1 : 0,
+                                    &raw) != PGB_RPC_OK)
+            return false;
+        res = (PGresult *) raw;
+        if (from == 0)
+            break;
+        if (PQntuples(res) > 0 &&
+            strtoll(PQgetvalue(res, 0, 0), NULL, 10) == from &&
+            log_local_entry(from, &t, &c) &&
+            t == strtoll(PQgetvalue(res, 0, 1), NULL, 10))
+            break;
+        PQclear(res);
+        from = 0;
+    }
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    our_term = PgbCtl->term;
+    LWLockRelease(PgbCtl->lock);
+
     n = PQntuples(res);
+    prev_term = (from > 0) ? strtoll(PQgetvalue(res, 0, 1), NULL, 10) : 0;
+    highest = from;
     for (i = 0; i < n; i++)
     {
         int64       idx = strtoll(PQgetvalue(res, i, 0), NULL, 10);
         int64       term = strtoll(PQgetvalue(res, i, 1), NULL, 10);
         bool        comm = (PQgetvalue(res, i, 3)[0] == 't');
+        bool        cut;
 
-        log_store(idx, term, PQgetvalue(res, i, 2), comm);
-        if (idx > highest)
-            highest = idx;
-        if (comm && idx > committed)
+        if (idx <= from)
+            continue;
+        if (idx != highest + 1 ||
+            !log_store_from_leader(idx, term, PQgetvalue(res, i, 2), comm,
+                                   prev_term, &cut))
+        {
+            complete = false;
+            break;
+        }
+        truncated |= cut;
+        prev_term = term;
+        highest = idx;
+        if (comm)
             committed = idx;
     }
     PQclear(res);
+
+    /*
+     * Entries past the leader's last one, from an earlier term and not
+     * committed, belong to a history the leader does not share: a deposed
+     * leader's own appends, say.  Entries of the current term came from
+     * this leader after it answered, and stay.
+     */
+    if (complete)
+    {
+        Oid         types[2] = {INT8OID, INT8OID};
+        Datum       args[2];
+
+        args[0] = Int64GetDatum(highest);
+        args[1] = Int64GetDatum(our_term);
+        SPI_execute_with_args("DELETE FROM pgbully.log"
+                              " WHERE log_index > $1 AND term < $2"
+                              "   AND NOT committed",
+                              2, types, args, NULL, false, 0);
+        if (SPI_processed > 0)
+        {
+            ereport(LOG,
+                    (errmsg("pgbully: dropped " UINT64_FORMAT " log entr%s "
+                            "past the leader's last entry " INT64_FORMAT,
+                            (uint64) SPI_processed,
+                            SPI_processed == 1 ? "y" : "ies", highest),
+                     errdetail("They were written on the losing side of a "
+                               "partition, or by a deposed leader.")));
+            truncated = true;
+        }
+
+        LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+        PgbCtl->log_verified_term = our_term;
+        LWLockRelease(PgbCtl->lock);
+    }
+
+    if (truncated)
+        log_lower_marks();
 
     if (committed > 0)
         log_mark_committed(committed);
@@ -728,11 +1289,18 @@ log_freshen(void)
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     behind = (PgbCtl->state != PGB_LEADER &&
               pgbully_advertised_current() &&
-              PgbCtl->leader_log_index > Max(PgbCtl->log_synced,
-                                             deferred_log.synced));
+              (PgbCtl->leader_log_index > Max(PgbCtl->log_synced,
+                                              deferred_log.synced) ||
+               PgbCtl->log_verified_term != PgbCtl->term));
     LWLockRelease(PgbCtl->lock);
 
-    /* In a transaction of its own where it can; see freshen() in kv.c. */
+    /*
+     * Once per term a follower checks its log against the new leader's even
+     * when it does not look behind: after a partition it may hold entries
+     * the leader does not, at indexes the leader has reached.
+     *
+     * In a transaction of its own where it can; see freshen() in kv.c.
+     */
     if (behind && !XactReadOnly && may_write_log() &&
         !pgbully_catch_up_on_self(true))
         log_catch_up();
@@ -1140,8 +1708,9 @@ pgbully_log_sync_with_leader(PG_FUNCTION_ARGS)
 
     require_shmem();
 
+    /* On the leader: pull from the peers, as the next append would. */
     if (am_leader())
-        PG_RETURN_BOOL(true);
+        PG_RETURN_BOOL(log_leader_sync_now());
 
     SPI_connect();
     log_ensure_seeded();
@@ -1157,11 +1726,14 @@ pgbully_log_sync_with_leader(PG_FUNCTION_ARGS)
 
 /*
  * rpc_log_apply(log_index, term, data, commit_index, leader_term,
- *               sender_id) -> bigint
+ *               sender_id, prev_term) -> bigint
  *
  * One entry from the leader -- or from this node itself, when it is the
  * leader storing its own entry.  Refused, returning NULL, if the sender's
- * term is older than ours or the sender is not a member.  Entries up to the leader's commit index are
+ * term is older than ours or the sender is not a member, and, unless
+ * prev_term is -1, if this node does not hold the sender's entry before it
+ * or would have to give up a committed entry for it; see
+ * log_store_from_leader().  Entries up to the leader's commit index are
  * marked committed.  Returns the highest index this node holds afterwards.
  */
 Datum
@@ -1173,9 +1745,11 @@ pgbully_rpc_log_apply(PG_FUNCTION_ARGS)
     int64       commit_index = PG_GETARG_INT64(3);
     int64       leader_term = PG_GETARG_INT64(4);
     int32       sender_id = (PG_NARGS() > 5) ? PG_GETARG_INT32(5) : 0;
+    int64       prev_term = (PG_NARGS() > 6) ? PG_GETARG_INT64(6) : -1;
     int64       our_term;
     int64       now_at;
     int64       committed;
+    bool        truncated = false;
 
     require_shmem();
 
@@ -1205,10 +1779,23 @@ pgbully_rpc_log_apply(PG_FUNCTION_ARGS)
 
     SPI_connect();
     log_ensure_seeded();
-    log_store(idx, entry_term, data, idx <= commit_index);
+    if (prev_term < 0)
+        log_store(idx, entry_term, data, idx <= commit_index);
+    else if (!log_store_from_leader(idx, entry_term, data,
+                                    idx <= commit_index, prev_term,
+                                    &truncated))
+    {
+        SPI_finish();
+        LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+        PgbCtl->repl_rejected++;
+        LWLockRelease(PgbCtl->lock);
+        PG_RETURN_NULL();
+    }
     committed = Min(commit_index, idx);
     if (committed > 0)
         log_mark_committed(committed);
+    if (truncated)
+        log_lower_marks();
     SPI_finish();
 
     note_log(idx, committed, false);

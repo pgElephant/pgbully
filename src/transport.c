@@ -521,8 +521,8 @@ pgbully_send_kv_apply(const PgbPeer *peer, const char *key, const char *value,
 
 /*
  * Fetch every row a peer has applied after from_version.  On success
- * *result_out holds a PGresult of (key, value, deleted, version) that the
- * caller must PQclear().
+ * *result_out holds a PGresult of (key, value, deleted, version, term) that
+ * the caller must PQclear().
  */
 PgbRpcResult
 pgbully_fetch_kv_since(const PgbPeer *peer, int64 from_version,
@@ -543,7 +543,7 @@ pgbully_fetch_kv_since(const PgbPeer *peer, int64 from_version,
     params[0] = v;
 
     res = PQexecParams(conn,
-                       "SELECT key, value, deleted, version"
+                       "SELECT key, value, deleted, version, term"
                        " FROM pgbully.rpc_kv_since($1) ORDER BY version",
                        1, NULL, params, NULL, NULL, 0);
 
@@ -565,6 +565,66 @@ pgbully_fetch_kv_since(const PgbPeer *peer, int64 from_version,
     return PGB_RPC_OK;
 }
 
+/*
+ * Ask the leader to reconcile the members' stores into its own; see
+ * rpc_kv_reconcile().  The leader contacts the other members meanwhile, so
+ * the call may take longer than the statement timeout these connections
+ * otherwise run with, which is lifted for it.  *leader_term is set to the
+ * term the leader answers with.  PGB_RPC_DECLINED if it does not lead.
+ */
+PgbRpcResult
+pgbully_send_kv_reconcile(const PgbPeer *peer, int64 history_term,
+                          int64 version, int64 *leader_term)
+{
+    PGconn     *conn;
+    PGresult   *res;
+    char        h[24];
+    char        v[24];
+    char        buf[24];
+    char        cmd[64];
+    const char *params[3];
+    PgbRpcResult rc;
+
+    *leader_term = 0;
+
+    conn = get_conn(peer);
+    if (conn == NULL)
+        return PGB_RPC_UNREACHABLE;
+
+    res = PQexec(conn, "SET statement_timeout = 0");
+    PQclear(res);
+
+    snprintf(h, sizeof(h), INT64_FORMAT, history_term);
+    snprintf(v, sizeof(v), INT64_FORMAT, version);
+    params[0] = h;
+    params[1] = v;
+
+    rc = call_with_sender(peer,
+                          "SELECT pgbully.rpc_kv_reconcile($1, $2, sender_id => $3)",
+                          "SELECT pgbully.rpc_kv_reconcile($1, $2)",
+                          2, params, buf, sizeof(buf));
+
+    /* A failed call drops the connection; put the timeout back if not. */
+    {
+        PgbConn    *slot = cache_slot(peer->node_id);
+
+        if (slot != NULL && slot->conn != NULL)
+        {
+            snprintf(cmd, sizeof(cmd), "SET statement_timeout = %d",
+                     pgbully_connect_timeout_ms);
+            res = PQexec(slot->conn, cmd);
+            PQclear(res);
+        }
+    }
+
+    if (rc != PGB_RPC_OK)
+        return rc;
+    if (buf[0] == '\0')
+        return PGB_RPC_DECLINED;
+    *leader_term = strtoll(buf, NULL, 10);
+    return PGB_RPC_OK;
+}
+
 /* -------------------------------------------------------------------------
  * Log replication
  *
@@ -574,36 +634,44 @@ pgbully_fetch_kv_since(const PgbPeer *peer, int64 from_version,
 /*
  * Push one log entry to a peer.  leader_term is the sender's current term,
  * which the peer fences on; entry_term is the term recorded in the entry,
- * which log_append() lets be older.  PGB_RPC_DECLINED if the peer refused it.
+ * which log_append() lets be older; prev_term is the term of the sender's
+ * entry just before it, which the peer must hold for the entry to be taken
+ * (-1 skips the check).  PGB_RPC_DECLINED if the peer refused it.
  */
 PgbRpcResult
 pgbully_send_log_apply(const PgbPeer *peer, int64 log_index, int64 entry_term,
-                       const char *data, int64 commit_index, int64 leader_term)
+                       const char *data, int64 commit_index, int64 leader_term,
+                       int64 prev_term)
 {
     char        i[24];
     char        t[24];
     char        c[24];
     char        l[24];
+    char        p[24];
     char        buf[24];
-    const char *params[6];
+    const char *params[7];
     PgbRpcResult rc;
 
     snprintf(i, sizeof(i), INT64_FORMAT, log_index);
     snprintf(t, sizeof(t), INT64_FORMAT, entry_term);
     snprintf(c, sizeof(c), INT64_FORMAT, commit_index);
     snprintf(l, sizeof(l), INT64_FORMAT, leader_term);
+    snprintf(p, sizeof(p), INT64_FORMAT, prev_term);
 
     params[0] = i;
     params[1] = t;
     params[2] = data;
     params[3] = c;
     params[4] = l;
+    params[5] = p;
 
+    /* The legacy form has to mention $6 too, or the call fails to plan. */
     rc = call_with_sender(peer,
                           "SELECT pgbully.rpc_log_apply($1, $2, $3, $4, $5,"
-                          " sender_id => $6)",
-                          "SELECT pgbully.rpc_log_apply($1, $2, $3, $4, $5)",
-                          5, params, buf, sizeof(buf));
+                          " prev_term => $6, sender_id => $7)",
+                          "SELECT pgbully.rpc_log_apply($1, $2, $3, $4, $5)"
+                          " FROM (SELECT $6::bigint) AS prev",
+                          6, params, buf, sizeof(buf));
     if (rc == PGB_RPC_OK && buf[0] == '\0')
         return PGB_RPC_DECLINED;
     return rc;

@@ -56,7 +56,8 @@ Yes, with weaker guarantees than a consensus store. Writes are accepted only
 on the leader and replicated to every member; reads are local on any node;
 `kv_put()` reports whether a majority held the write. Because the election
 does not consider who holds which writes, a write can be lost with its
-leader, and a partition can leave the nodes with different values. Good for
+leader, and after a partition the side with the newer term keeps its writes
+and the other side's are dropped. Good for
 cluster-scoped configuration, wrong for anything you cannot lose. See
 [replication](../concepts/replication.md#the-keyvalue-store).
 
@@ -64,8 +65,10 @@ cluster-scoped configuration, wrong for anything you cannot lose. See
 
 Yes, with the same caveat. `replicate_entry()` keeps an ordered,
 leader-owned log whose entries are committed once a majority holds them. But
-leadership is decided by id, not by who holds the most entries, so after a
-partition the nodes can hold different entries at the same index. See
+leadership is decided by id, not by who holds the most entries. After a
+partition the logs are brought back into line, a committed entry winning
+over one that is not, but an entry that was never committed may be
+replaced. See
 [replication](../concepts/replication.md#the-replicated-log).
 
 ### Does pgBully move data, promote replicas, or fence writes?

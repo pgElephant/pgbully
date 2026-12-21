@@ -41,8 +41,11 @@ deletion is stored as a tombstone row so that it replicates like any other
 write.
 
 A member applies a row only if its term is at least the member's own and its
-version is higher than the version the member holds for that key. A deposed
-leader's late writes are therefore dropped on arrival.
+version is higher than the version the member holds for that key, or the
+same version written at a higher term. A deposed leader's late writes are
+therefore dropped on arrival. Every row keeps the term it was written in,
+however it reaches a member, which is what lets the store be reconciled
+after a partition; see [new leaders](#new-leaders).
 
 ### Majority hold
 
@@ -164,6 +167,17 @@ heartbeat call, so the leader's heartbeats to the other members do not wait
 for it. A
 node that was down therefore heals in both directions.
 
+The same worker also reconciles the store, once per term, before the member
+takes anything else from a new leader. It asks the leader to reconcile with
+`rpc_kv_reconcile()`: the leader fetches the stores of the members it can
+reach, and if one of them holds a later history than its own (a higher
+term among its rows), takes that store as its own, dropping its rows that the store lacks. The member then fetches the
+leader's whole store and takes it as its own in the same way. A leader
+also reconciles before its own first write in a term, since that write
+alone would make its store the latest. After a
+partition, that is what makes every node hold the same rows; see
+[split brain](split-brain.md#the-keyvalue-store).
+
 ### Resets
 
 `kv_reset()` empties the store on the leader and every reachable member, and
@@ -206,9 +220,11 @@ What it does **not** guarantee:
   heartbeat, majority or not.
 - **Consistency through a partition.** Each side may elect a leader. The
   side without a majority returns `NULL` (or `false`) for every write, but a
-  write that returned `NULL` still commits locally if its transaction does,
-  and when the partition heals the two sides' writes are not reconciled. See
-  [split brain](split-brain.md#what-happens-to-the-data).
+  write that returned `NULL` still commits locally if its transaction does.
+  When the partition heals, the side whose rows carry the newer term wins,
+  whether or not it held a majority, and the other side's writes from the
+  partition are dropped. See
+  [split brain](split-brain.md#the-keyvalue-store).
 
 Use the store for cluster-scoped configuration that every node should be
 able to read locally, not for data you cannot afford to lose.
@@ -230,15 +246,21 @@ indexes dense and every copy identical to the leader's.
 The appending backend then pushes the entry to every reachable member with
 `rpc_log_apply()`. A member refuses an entry from a sender whose term is
 older than its own, so a deposed leader cannot write through it, and from a
-sender that is not a member, so a removed node cannot either. Where a
-member already holds a different entry at the same index, it keeps the one
-with the higher term.
+sender that is not a member, so a removed node cannot either. A member
+takes an entry only if it already holds the leader's entry just before it,
+so every member that takes an entry holds the leader's log up to it. Where
+it holds a different entry at the same index, the leader's replaces it, and
+the entries after it are dropped, unless the member's entry is committed
+and the leader's is not. A member that refuses an entry because it lacks
+the one before it is sent the entries it lacks.
 
 An entry is **committed** once a majority of the members, the leader
 included, holds it; `replicate_entry()` returns `true` then, or `NULL` if a
 majority did not confirm it, in which case the entry stays stored and may be
-committed later. Members learn the leader's commit index with every entry
-pushed to them and on every catch-up.
+committed later. As in Raft, only an entry of the leader's current term is
+committed by counting; one that `log_append()` writes under an older term is
+committed with the next current-term entry. Members learn the leader's
+commit index with every entry pushed to them and on every catch-up.
 
 ### Catch-up
 
@@ -254,11 +276,20 @@ believed.
 
 ### New leaders
 
-Before its first append in a term, a new leader pulls every entry it lacks
-from the members it can reach. Without that, a node that was down while
-entries were committed could win the election on its id and overwrite them.
-The pull happens on the first append, not on a read: until the new leader
-appends, `log_get_entry()` on it does not show entries it lacks.
+In each term, before it sends a member anything, the leader compares that
+member's log with its own from its commit index on. At the first index where
+they differ, a committed entry wins over one that is not, and otherwise the
+entry written at the higher term wins; if the member's wins, its entries
+from there on replace the leader's. Where the leader has no entry, the
+member's fills the gap. Without that, a node that was down while entries
+were committed could win the election on its id and overwrite them. The
+comparison happens on the first append, or at once with
+`log_sync_with_leader()` on the leader, not on a read: until then,
+`log_get_entry()` on the new leader does not show entries it lacks.
+
+Once per term a follower also checks its log against the leader's before a
+read, even when it does not look behind, and drops entries past the
+leader's last one that are not committed and come from an earlier term.
 
 ### The applied index
 
@@ -272,9 +303,10 @@ that node, since an uncommitted entry may still be replaced.
 While one leader is in charge, every member sees the same entries in the
 same order, and a committed entry is held by a majority. Leadership is still
 decided by id, not by who holds the most entries, so a partition can elect a
-leader on each side, and the two sides' entries at the same indexes are not
-reconciled when it heals; see
-[split brain](split-brain.md#what-happens-to-the-data). Treat the log as an
+leader on each side. When it heals, the logs are brought back into line: an
+entry a majority committed is kept, and entries only a minority held may be
+replaced; see [split brain](split-brain.md#the-replicated-log). Treat the
+log as an
 ordered event stream that survives the loss of a minority of members while
 the network is whole, not as a consensus log.
 

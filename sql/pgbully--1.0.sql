@@ -61,18 +61,39 @@ CREATE FUNCTION pgbully.rpc_kv_discard(key text, version bigint,
     AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_discard'
     LANGUAGE C STRICT;
 
+-- term is the term each row was written in.  A row with an empty key is a
+-- marker: deleted, a reset made at that version; not deleted, the leader
+-- reconciled its store with its peers at that version, so a follower checks
+-- its own store against it again.
 CREATE FUNCTION pgbully.rpc_kv_since(from_version bigint,
     OUT key      text,
     OUT value    text,
     OUT deleted  boolean,
-    OUT version  bigint)
+    OUT version  bigint,
+    OUT term     bigint)
     RETURNS SETOF record
     AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_since'
     LANGUAGE C STRICT;
 
+-- A follower asking the leader to merge the members' stores into its own,
+-- once per term, before the follower makes its store match the leader's.
+-- history_term and version describe the caller's store: the highest term,
+-- and the highest version, of the rows it holds.  A caller whose store is newer than the leader's makes the leader
+-- merge again.  Returns the leader's term, or NULL if this node does not
+-- lead or the sender is not a member.
+CREATE FUNCTION pgbully.rpc_kv_reconcile(history_term bigint, version bigint,
+                                         sender_id integer DEFAULT 0)
+    RETURNS bigint
+    AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_reconcile'
+    LANGUAGE C STRICT;
+
+-- prev_term is the term of the sender's entry at log_index - 1: the entry is
+-- taken only if this node holds that entry too, so that every node that takes
+-- an entry holds the same log up to it.  -1 skips the check.
 CREATE FUNCTION pgbully.rpc_log_apply(log_index bigint, term bigint, data text,
                                       commit_index bigint, leader_term bigint,
-                                      sender_id integer DEFAULT 0)
+                                      sender_id integer DEFAULT 0,
+                                      prev_term bigint DEFAULT -1)
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_rpc_log_apply'
     LANGUAGE C STRICT;
