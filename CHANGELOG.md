@@ -82,6 +82,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   offers a lagging leader the key/value rows it lacks, one offer at a time
   per node, checking for interrupts and stopping at the first failed call.
   A slow follower can no longer stall heartbeats to the other members (#38).
+- `add_node()` and `remove_node()` always raise when this node turns out
+  not to be the leader as the change is installed.  They used to re-check,
+  and could go on to install the list without holding the shared-memory
+  lock if the leadership had come back in between (#41).
 - A new leader takes the newest membership list any reachable member holds
   before it builds a change, so a change it missed is no longer undone
   (#33).

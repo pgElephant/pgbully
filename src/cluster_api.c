@@ -273,24 +273,13 @@ pgbully_compat_init(PG_FUNCTION_ARGS)
 }
 
 /*
- * Refuse a membership change on a follower, naming the leader.  The same
+ * Raise the error for a membership change refused because this node is not
+ * the leader, naming the leader if one is known.  Never returns.  The same
  * shape as the key/value store's check, so a caller can treat both alike.
  */
 static void
-require_leader(const char *what)
+not_leader_error(const char *what, int32 leader)
 {
-    int32       leader;
-    bool        is_leader;
-
-    LWLockAcquire(PgbCtl->lock, LW_SHARED);
-    is_leader = (PgbCtl->state == PGB_LEADER &&
-                 PgbCtl->leader_id == PgbCtl->my_node_id);
-    leader = PgbCtl->leader_id;
-    LWLockRelease(PgbCtl->lock);
-
-    if (is_leader)
-        return;
-
     if (leader == PGBULLY_NO_LEADER)
         ereport(ERROR,
                 (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -303,6 +292,23 @@ require_leader(const char *what)
              errmsg("cannot %s: this node is not the leader", what),
              errdetail("Node %d currently leads the cluster.", leader),
              errhint("Membership changes must be issued on the leader.")));
+}
+
+/* Refuse a membership change on a follower. */
+static void
+require_leader(const char *what)
+{
+    int32       leader;
+    bool        is_leader;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    is_leader = (PgbCtl->state == PGB_LEADER &&
+                 PgbCtl->leader_id == PgbCtl->my_node_id);
+    leader = PgbCtl->leader_id;
+    LWLockRelease(PgbCtl->lock);
+
+    if (!is_leader)
+        not_leader_error(what, leader);
 }
 
 /*
@@ -324,12 +330,23 @@ commit_membership(int64 cmd, const char *what,
     int         acks;
     int         need;
 
+    /*
+     * Always raise here.  Re-checking the leadership after releasing the
+     * lock could find it regained, and carry on to install the list without
+     * the lock that callers and this function rely on.
+     */
     if (PgbCtl->state != PGB_LEADER ||
         PgbCtl->leader_id != PgbCtl->my_node_id)
     {
+        int32       leader = PgbCtl->leader_id;
+
+        /* Stepping down: we may still be recorded as the leader. */
+        if (leader == PgbCtl->my_node_id)
+            leader = PGBULLY_NO_LEADER;
         LWLockRelease(PgbCtl->lock);
         pgbully_command_finish(cmd, PGB_CMD_FAILED, "not the leader");
-        require_leader(what);
+        not_leader_error(what, leader);
+        pg_unreachable();
     }
 
     term = PgbCtl->term;
