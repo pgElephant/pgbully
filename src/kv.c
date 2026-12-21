@@ -365,6 +365,10 @@ catch_up(void)
 
     PQclear(res);
 
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    PgbCtl->repl_received += n;
+    LWLockRelease(PgbCtl->lock);
+
     if (highest > 0)
     {
         note_applied(highest);
@@ -527,6 +531,8 @@ pgbully_kv_put(PG_FUNCTION_ARGS)
     char       *value;
     int64       version;
     int64       term;
+    int64       cmd;
+    MemoryContext caller_cxt = CurrentMemoryContext;
 
     require_shmem();
 
@@ -557,16 +563,27 @@ pgbully_kv_put(PG_FUNCTION_ARGS)
     term = PgbCtl->term;
     LWLockRelease(PgbCtl->lock);
 
-    SPI_connect();
-    version = next_version();
-    store_row(key, value, false, version, term);
-    SPI_finish();
+    cmd = pgbully_command_begin(PGB_CMD_KV_PUT, 0, key);
+    PG_TRY();
+    {
+        SPI_connect();
+        version = next_version();
+        store_row(key, value, false, version, term);
+        SPI_finish();
 
-    note_applied(version);
-    bump(&PgbCtl->kv_puts);
+        note_applied(version);
+        bump(&PgbCtl->kv_puts);
 
-    replicate_row(key, value, false, version, term);
+        replicate_row(key, value, false, version, term);
+    }
+    PG_CATCH();
+    {
+        pgbully_command_fail_from_error(cmd, caller_cxt);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
 
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
     PG_RETURN_BOOL(true);
 }
 
@@ -575,10 +592,11 @@ Datum
 pgbully_kv_delete(PG_FUNCTION_ARGS)
 {
     char       *key;
-    int64       version;
+    int64       version = 0;
     int64       term;
-    bool        existed = false;
-    int         rc;
+    volatile bool existed = false;
+    int64       cmd;
+    MemoryContext caller_cxt = CurrentMemoryContext;
 
     require_shmem();
 
@@ -593,39 +611,56 @@ pgbully_kv_delete(PG_FUNCTION_ARGS)
     term = PgbCtl->term;
     LWLockRelease(PgbCtl->lock);
 
-    SPI_connect();
-
+    cmd = pgbully_command_begin(PGB_CMD_KV_DELETE, 0, key);
+    PG_TRY();
     {
         Oid         types[1] = {TEXTOID};
         Datum       values[1];
+        int         rc;
+
+        SPI_connect();
 
         values[0] = CStringGetTextDatum(key);
         rc = SPI_execute_with_args(
             "SELECT 1 FROM pgbully.kv WHERE key = $1 AND NOT deleted",
             1, types, values, NULL, true, 1);
         existed = (rc == SPI_OK_SELECT && SPI_processed == 1);
-    }
 
-    if (existed)
+        if (existed)
+        {
+            /*
+             * A tombstone, not a DELETE: the row has to reach the peers, and
+             * a missing row cannot be replicated.  kv_compact() clears them
+             * later.
+             */
+            version = next_version();
+            store_row(key, NULL, true, version, term);
+        }
+
+        SPI_finish();
+
+        if (existed)
+        {
+            note_applied(version);
+            bump(&PgbCtl->kv_deletes);
+
+            replicate_row(key, NULL, true, version, term);
+        }
+    }
+    PG_CATCH();
     {
-        /*
-         * A tombstone, not a DELETE: the row has to reach the peers, and a
-         * missing row cannot be replicated.  kv_compact() clears them later.
-         */
-        version = next_version();
-        store_row(key, NULL, true, version, term);
+        pgbully_command_fail_from_error(cmd, caller_cxt);
+        PG_RE_THROW();
     }
-
-    SPI_finish();
+    PG_END_TRY();
 
     if (!existed)
+    {
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, "key does not exist");
         PG_RETURN_BOOL(false);
+    }
 
-    note_applied(version);
-    bump(&PgbCtl->kv_deletes);
-
-    replicate_row(key, NULL, true, version, term);
-
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
     PG_RETURN_BOOL(true);
 }
 
@@ -642,7 +677,9 @@ pgbully_kv_compact(PG_FUNCTION_ARGS)
     int64       upto;
     Oid         types[1] = {INT8OID};
     Datum       values[1];
-    uint64      removed;
+    volatile uint64 removed = 0;
+    int64       cmd;
+    MemoryContext caller_cxt = CurrentMemoryContext;
 
     require_shmem();
     require_leader("compact the store");
@@ -653,12 +690,23 @@ pgbully_kv_compact(PG_FUNCTION_ARGS)
 
     values[0] = Int64GetDatum(upto);
 
-    SPI_connect();
-    SPI_execute_with_args("DELETE FROM pgbully.kv"
-                          " WHERE deleted AND version < $1",
-                          1, types, values, NULL, false, 0);
-    removed = SPI_processed;
-    SPI_finish();
+    cmd = pgbully_command_begin(PGB_CMD_KV_COMPACT, 0, NULL);
+    PG_TRY();
+    {
+        SPI_connect();
+        SPI_execute_with_args("DELETE FROM pgbully.kv"
+                              " WHERE deleted AND version < $1",
+                              1, types, values, NULL, false, 0);
+        removed = SPI_processed;
+        SPI_finish();
+    }
+    PG_CATCH();
+    {
+        pgbully_command_fail_from_error(cmd, caller_cxt);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
 
     ereport(NOTICE,
             (errmsg("pgbully: compacted " UINT64_FORMAT " tombstone(s)",
@@ -683,14 +731,26 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
     int64       version;
     int64       term;
     int         i;
+    int64       cmd;
+    MemoryContext caller_cxt = CurrentMemoryContext;
 
     require_shmem();
     require_leader("reset the store");
 
-    SPI_connect();
-    ensure_seeded();
-    SPI_execute("DELETE FROM pgbully.kv", false, 0);
-    SPI_finish();
+    cmd = pgbully_command_begin(PGB_CMD_KV_RESET, 0, NULL);
+    PG_TRY();
+    {
+        SPI_connect();
+        ensure_seeded();
+        SPI_execute("DELETE FROM pgbully.kv", false, 0);
+        SPI_finish();
+    }
+    PG_CATCH();
+    {
+        pgbully_command_fail_from_error(cmd, caller_cxt);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     PgbCtl->kv_version++;       /* so followers see a change, never a rewind */
@@ -715,6 +775,7 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
         pgbully_send_kv_apply(&peers[i], "", NULL, true, version, term);
     }
 
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
     PG_RETURN_BOOL(true);
 }
 
@@ -971,8 +1032,11 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
     version = PG_GETARG_INT64(3);
     term = PG_GETARG_INT64(4);
 
-    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     our_term = PgbCtl->term;
+    PgbCtl->repl_received++;
+    if (term < our_term)
+        PgbCtl->repl_rejected++;
     LWLockRelease(PgbCtl->lock);
 
     if (term < our_term)

@@ -209,6 +209,7 @@ my $public_fns = join(',', sort qw(
     node_id leader is_leader term state status peers
     get_cluster_status get_nodes get_nodes_from_raft get_nodes_json
     get_worker_state get_version get_leader get_term get_queue_status
+    get_command_status get_apply_queue_stats
     kv_get kv_exists kv_list_keys kv_get_stats));
 
 is($n1->safe_psql('postgres', <<'SQL'),
@@ -321,6 +322,46 @@ foreach my $fn (
             "SELECT to_regprocedure('$fn') IS NULL"),
         't', "$fn is not declared");
 }
+
+# ---------------------------------------------------------------------------
+# 6a. What became of each command, and the apply path's health
+# ---------------------------------------------------------------------------
+is($n2->safe_psql('postgres', <<'SQL'),
+SELECT status FROM pgbully.get_command_status()
+WHERE command_type = 'kv_put' AND key = 'app/mode'
+ORDER BY command_id LIMIT 1
+SQL
+    'applied', 'a completed kv_put() is listed as applied');
+is($n2->safe_psql('postgres', <<'SQL'),
+SELECT status || '|' || error_message FROM pgbully.get_command_status()
+WHERE command_type = 'kv_delete' AND key = 'app/owner'
+ORDER BY command_id DESC LIMIT 1
+SQL
+    'failed|key does not exist',
+    'deleting a missing key is listed as failed, with the reason');
+is($n2->safe_psql('postgres', <<'SQL'),
+SELECT count(*) FROM pgbully.get_command_status()
+WHERE queued OR client_id IS NULL
+SQL
+    '0', 'nothing is left queued, and every command has a client id');
+is($n1->safe_psql('postgres', <<'SQL'),
+SELECT string_agg(command_type || ':' || node_id || ':' || status, ',' ORDER BY command_id)
+FROM pgbully.get_command_status()
+WHERE command_type IN ('add_node', 'remove_node')
+SQL
+    'add_node:7:applied,remove_node:7:applied,remove_node:1:failed',
+    'membership changes are listed with their node and outcome');
+
+is($n1->safe_psql('postgres', <<'SQL'),
+SELECT entries_enqueued > 0 AND entries_enqueued = entries_dequeued
+       AND queue_depth = 0 AND command_queue_depth = 0
+       AND last_applied_index > 0
+FROM pgbully.get_apply_queue_stats()
+SQL
+    't', 'the follower counts the rows it applied from the leader');
+cmp_ok($n2->safe_psql('postgres',
+        'SELECT entries_rejected FROM pgbully.get_apply_queue_stats()'),
+    '>=', 1, 'and the stale-term row is counted as rejected');
 
 # ---------------------------------------------------------------------------
 # 6b. A node that was down does not take the cluster backwards

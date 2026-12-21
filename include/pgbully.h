@@ -76,6 +76,49 @@ typedef struct PgbPeer
 } PgbPeer;
 
 /*
+ * Recent commands -- key/value writes and membership changes -- kept so SQL
+ * can see what became of each one (pgbully.get_command_status()).  A ring:
+ * command id N lives in slot (N - 1) % PGBULLY_MAX_COMMANDS until command
+ * N + PGBULLY_MAX_COMMANDS overwrites it.
+ */
+#define PGBULLY_MAX_COMMANDS    128
+#define PGBULLY_CMD_KEY_LEN     128
+#define PGBULLY_CMD_CLIENT_LEN  32
+#define PGBULLY_CMD_ERROR_LEN   256
+
+typedef enum PgbCmdType
+{
+    PGB_CMD_ADD_NODE = 0,
+    PGB_CMD_REMOVE_NODE,
+    PGB_CMD_KV_PUT,
+    PGB_CMD_KV_DELETE,
+    PGB_CMD_KV_COMPACT,
+    PGB_CMD_KV_RESET,
+    PGB_CMD_LOG_APPEND,
+    PGB_CMD_LOG_COMMIT,
+    PGB_CMD_LOG_APPLY
+} PgbCmdType;
+
+typedef enum PgbCmdStatus
+{
+    PGB_CMD_PENDING = 0,    /* accepted, still being carried out */
+    PGB_CMD_PROPOSED,       /* sent to the peers, outcome not confirmed */
+    PGB_CMD_APPLIED,        /* carried out */
+    PGB_CMD_FAILED          /* rejected or raised an error */
+} PgbCmdStatus;
+
+typedef struct PgbCommand
+{
+    int64           id;                 /* 0 = slot never used */
+    PgbCmdType      type;
+    PgbCmdStatus    status;
+    int32           node_id;            /* membership changes only */
+    char            key[PGBULLY_CMD_KEY_LEN];          /* key/value only */
+    char            client_id[PGBULLY_CMD_CLIENT_LEN];
+    char            error[PGBULLY_CMD_ERROR_LEN];
+} PgbCommand;
+
+/*
  * The single shared-memory control block.  All mutable fields are protected
  * by ->lock except where noted.
  */
@@ -131,6 +174,18 @@ typedef struct PgbShared
     int64           kv_puts;
     int64           kv_deletes;
     int64           kv_gets;
+
+    /*
+     * Replicated rows that arrived from the leader, and how many of them
+     * were refused for carrying a stale term.  pgBully applies a row in the
+     * call that delivers it, so nothing ever waits in a queue.
+     */
+    int64           repl_received;
+    int64           repl_rejected;
+
+    /* recent commands, see PgbCommand */
+    int64           last_command_id;
+    PgbCommand      commands[PGBULLY_MAX_COMMANDS];
 } PgbShared;
 
 /* ---- GUC-backed configuration (defined in config.c) ---- */
@@ -199,6 +254,13 @@ extern PgbRpcResult pgbully_fetch_kv_since(const PgbPeer *peer,
 extern void pgbully_kv_offer_to_leader(int32 leader_id, int64 leader_version);
 extern PgbRpcResult pgbully_send_ping(const PgbPeer *peer, int32 *peer_id_out);
 extern void pgbully_transport_reset(void);  /* drop all cached connections */
+
+/* ---- commands.c ---- */
+extern int64 pgbully_command_begin(PgbCmdType type, int32 node_id,
+                                   const char *key);
+extern void pgbully_command_finish(int64 id, PgbCmdStatus status,
+                                   const char *error);
+extern void pgbully_command_fail_from_error(int64 id, MemoryContext cxt);
 
 /* ---- worker.c ---- */
 extern void pgbully_register_worker(void);

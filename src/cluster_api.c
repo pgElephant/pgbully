@@ -292,6 +292,7 @@ pgbully_add_node(PG_FUNCTION_ARGS)
     int         slot = -1;
     int         i;
     bool        replaced = false;
+    int64       cmd;
 
     require_shmem();
 
@@ -307,6 +308,8 @@ pgbully_add_node(PG_FUNCTION_ARGS)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("port %d is out of range 1..65535", port)));
+
+    cmd = pgbully_command_begin(PGB_CMD_ADD_NODE, node_id, NULL);
 
     /*
      * Borrow dbname/user from a configured peer so the synthesized entry is
@@ -341,10 +344,13 @@ pgbully_add_node(PG_FUNCTION_ARGS)
         append_conninfo_kv(&conninfo, "user", user);
 
     if (conninfo.len >= PGBULLY_CONNINFO_LEN)
+    {
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, "conninfo is too long");
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("synthesized conninfo for node %d is too long (max %d)",
                         node_id, PGBULLY_CONNINFO_LEN - 1)));
+    }
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
 
@@ -376,6 +382,8 @@ pgbully_add_node(PG_FUNCTION_ARGS)
         if (PgbCtl->npeers >= PGBULLY_MAX_NODES)
         {
             LWLockRelease(PgbCtl->lock);
+            pgbully_command_finish(cmd, PGB_CMD_FAILED,
+                                   "cluster already has the maximum number of nodes");
             ereport(ERROR,
                     (errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
                      errmsg("cannot add node %d: cluster already has the "
@@ -399,6 +407,7 @@ pgbully_add_node(PG_FUNCTION_ARGS)
 
     pfree(conninfo.data);
     wake_worker();
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
 
     ereport(NOTICE,
             (errmsg("pgbully: node %d %s in shared memory",
@@ -421,14 +430,19 @@ pgbully_remove_node(PG_FUNCTION_ARGS)
     int32       node_id = PG_GETARG_INT32(0);
     bool        found = false;
     int         i;
+    int64       cmd;
 
     require_shmem();
+
+    cmd = pgbully_command_begin(PGB_CMD_REMOVE_NODE, node_id, NULL);
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
 
     if (node_id == PgbCtl->my_node_id)
     {
         LWLockRelease(PgbCtl->lock);
+        pgbully_command_finish(cmd, PGB_CMD_FAILED,
+                               "cannot remove the local node");
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("cannot remove node %d: it is the local node",
@@ -460,12 +474,14 @@ pgbully_remove_node(PG_FUNCTION_ARGS)
 
     if (!found)
     {
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, "node is not a member");
         ereport(WARNING,
                 (errmsg("pgbully: node %d is not a member", node_id)));
         PG_RETURN_BOOL(false);
     }
 
     wake_worker();
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
 
     ereport(NOTICE,
             (errmsg("pgbully: node %d removed from shared memory", node_id),

@@ -250,6 +250,41 @@ CREATE FUNCTION pgbully.get_queue_status()
     AS 'MODULE_PATHNAME', 'pgbully_get_queue_status'
     LANGUAGE C;
 
+-- Recent key/value writes and membership changes on this node, and how each
+-- one ended: pending, proposed (sent, outcome unconfirmed), applied or failed.
+CREATE FUNCTION pgbully.get_command_status()
+    RETURNS TABLE(
+        command_id     bigint,
+        command_type   text,
+        status         text,
+        queued         boolean,
+        node_id        integer,
+        key            text,
+        client_id      text,
+        error_message  text)
+    AS 'MODULE_PATHNAME', 'pgbully_get_command_status'
+    LANGUAGE C;
+
+-- Health of the path that applies rows arriving from the leader.  pgBully
+-- applies each row in the call that delivers it, so the queue fields are
+-- always zero.
+CREATE FUNCTION pgbully.get_apply_queue_stats(
+    OUT queue_depth          bigint,
+    OUT queue_capacity       integer,
+    OUT entries_enqueued     bigint,
+    OUT entries_dequeued     bigint,
+    OUT dropped_queue_full   bigint,
+    OUT dropped_too_large    bigint,
+    OUT dropped_no_worker    bigint,
+    OUT entries_rejected     bigint,
+    OUT last_applied_index   bigint,
+    OUT retry_index          bigint,
+    OUT retry_attempts       bigint,
+    OUT command_queue_depth  integer)
+    RETURNS record
+    AS 'MODULE_PATHNAME', 'pgbully_get_apply_queue_stats'
+    LANGUAGE C;
+
 -- ===========================================================================
 -- etcd-compatible views
 -- ===========================================================================
@@ -574,6 +609,8 @@ GRANT EXECUTE ON FUNCTION pgbully.get_version() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgbully.get_leader() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgbully.get_term() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgbully.get_queue_status() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_command_status() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_apply_queue_stats() TO PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pgbully.kv_get(text) TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgbully.kv_exists(text) TO PUBLIC;

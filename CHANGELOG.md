@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `pgbully.get_command_status()` lists recent key/value writes and membership
+  changes with their outcome, and `pgbully.get_apply_queue_stats()` reports on
+  the rows applied from the leader (#9).
+
 ### Fixed
 - `pgbully.kv_get()` and `pgbully.kv_list_keys()` no longer return memory
   freed by `SPI_finish()`; on an assert-enabled server they returned an empty

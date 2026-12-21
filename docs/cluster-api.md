@@ -156,6 +156,41 @@ for an asynchronous applier; pgBully applies membership changes synchronously.
 Columns are `cmd_position`, `command_type`, `node_id`, `address`, `port`,
 `log_data`.
 
+### `pgbully.get_command_status() → table`
+
+The most recent 128 commands on this node — key/value writes
+(`kv_put`, `kv_delete`, `kv_compact`, `kv_reset`) and membership changes
+(`add_node`, `remove_node`) — oldest first. Use it to find out what became of
+a write whose result you did not see.
+
+| Column | Type | Notes |
+|---|---|---|
+| `command_id` | `bigint` | Increases with every command on this node |
+| `command_type` | `text` | `kv_put`, `kv_delete`, `kv_compact`, `kv_reset`, `add_node`, `remove_node` |
+| `status` | `text` | `pending`, `proposed` (sent to the peers, outcome not confirmed), `applied` or `failed` |
+| `queued` | `boolean` | True while the command is still `pending` |
+| `node_id` | `integer` | The member added or removed; `NULL` for key/value commands |
+| `key` | `text` | The key written; `NULL` for other commands |
+| `client_id` | `text` | `<backend pid>.<sequence>`, unique per call |
+| `error_message` | `text` | Why a `failed` command failed |
+
+The list lives in shared memory: it is per node, and it starts empty when
+PostgreSQL restarts.
+
+### `pgbully.get_apply_queue_stats() → record`
+
+The health of the path that applies rows arriving from the leader. pgBully
+applies each row in the call that delivers it, so there is no queue to fill:
+`queue_depth`, `queue_capacity`, the three `dropped_*` counters,
+`retry_index` and `retry_attempts` are always `0`.
+
+| Column | Type | Notes |
+|---|---|---|
+| `entries_enqueued` / `entries_dequeued` | `bigint` | Rows that arrived from the leader, pushed or pulled during catch-up |
+| `entries_rejected` | `bigint` | Rows refused because they carried a stale term |
+| `last_applied_index` | `bigint` | The key/value version this node has reached |
+| `command_queue_depth` | `integer` | Commands on this node still `pending` |
+
 ---
 
 ## Views
