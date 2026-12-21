@@ -58,13 +58,17 @@
 #include "libpq-fe.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "postmaster/bgworker.h"
+#include "storage/ipc.h"
 #include "storage/lwlock.h"
+#include "tcop/tcopprot.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 
 #include "compat.h"
@@ -1272,11 +1276,12 @@ catch_up(bool force)
  * the leader accepts it.  Once the leader has caught up it advertises the
  * higher version and this stops firing.
  *
- * Called from the heartbeat handler, which is an ordinary backend, so SPI and
- * libpq are both available.
+ * Runs in a background worker of its own, started by pgbully_kv_offer_start()
+ * below, so that the leader's heartbeat does not wait for one round trip per
+ * row.
  */
-void
-pgbully_kv_offer_to_leader(int32 leader_id, int64 leader_version)
+static void
+kv_offer_to_leader(int32 leader_id, int64 leader_version)
 {
     PgbPeer     leader_peer;
     int64       ours;
@@ -1346,16 +1351,126 @@ pgbully_kv_offer_to_leader(int32 leader_id, int64 leader_version)
             char       *del = SPI_getvalue(tt->vals[i], tt->tupdesc, 3);
             char       *ver = SPI_getvalue(tt->vals[i], tt->tupdesc, 4);
 
+            CHECK_FOR_INTERRUPTS();
+
             if (key == NULL || ver == NULL)
                 continue;
 
-            pgbully_send_kv_apply(&leader_peer, key, value,
-                                  del != NULL && del[0] == 't',
-                                  strtoll(ver, NULL, 10), term);
+            /* An unreachable leader would cost a timeout per row: stop. */
+            if (pgbully_send_kv_apply(&leader_peer, key, value,
+                                      del != NULL && del[0] == 't',
+                                      strtoll(ver, NULL, 10), term) != PGB_RPC_OK)
+                break;
         }
     }
 
     SPI_finish();
+}
+
+/*
+ * What the heartbeat handler hands the offer worker, in bgw_extra.
+ */
+typedef struct KvOfferArgs
+{
+    Oid         dboid;
+    Oid         roleid;
+    int32       leader_id;
+    int64       leader_version;
+} KvOfferArgs;
+
+/*
+ * An offer worker that has not finished after this long is presumed lost,
+ * and the next heartbeat may start another.  Offering a row twice is
+ * harmless: the leader keeps the newer version of each key.
+ */
+#define KV_OFFER_STALE_MS   60000
+
+/*
+ * Start a background worker to offer the leader the rows it lacks, unless
+ * one is already at it.  Called from the heartbeat handler, which returns at
+ * once; the worker connects to the heartbeat's database as its role.
+ */
+void
+pgbully_kv_offer_start(int32 leader_id, int64 leader_version)
+{
+    BackgroundWorker worker;
+    KvOfferArgs args;
+    TimestampTz now = GetCurrentTimestamp();
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    if (PgbCtl->kv_offer_running &&
+        pgb_ts_diff_ms(PgbCtl->kv_offer_started, now) < KV_OFFER_STALE_MS)
+    {
+        LWLockRelease(PgbCtl->lock);
+        return;
+    }
+    PgbCtl->kv_offer_running = true;
+    PgbCtl->kv_offer_started = now;
+    LWLockRelease(PgbCtl->lock);
+
+    memset(&args, 0, sizeof(args));
+    args.dboid = MyDatabaseId;
+    args.roleid = GetUserId();
+    args.leader_id = leader_id;
+    args.leader_version = leader_version;
+
+    memset(&worker, 0, sizeof(worker));
+    worker.bgw_flags = BGWORKER_SHMEM_ACCESS |
+        BGWORKER_BACKEND_DATABASE_CONNECTION;
+    worker.bgw_start_time = BgWorkerStart_RecoveryFinished;
+    worker.bgw_restart_time = BGW_NEVER_RESTART;
+    snprintf(worker.bgw_library_name, BGW_MAXLEN, "pgbully");
+    snprintf(worker.bgw_function_name, BGW_MAXLEN, "pgbully_kv_offer_main");
+    snprintf(worker.bgw_name, BGW_MAXLEN, "pgbully key/value offer");
+    snprintf(worker.bgw_type, BGW_MAXLEN, "pgbully");
+    StaticAssertStmt(sizeof(KvOfferArgs) <= BGW_EXTRALEN,
+                     "KvOfferArgs does not fit in bgw_extra");
+    memcpy(worker.bgw_extra, &args, sizeof(args));
+
+    if (!RegisterDynamicBackgroundWorker(&worker, NULL))
+    {
+        /* No free slot: the next heartbeat tries again. */
+        LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+        PgbCtl->kv_offer_running = false;
+        LWLockRelease(PgbCtl->lock);
+        ereport(DEBUG1,
+                (errmsg("pgbully: could not start a worker to offer rows to "
+                        "leader %d", leader_id)));
+    }
+}
+
+/* Let the next heartbeat start another offer, however this one ends. */
+static void
+kv_offer_exit(int code, Datum arg)
+{
+    LWLockReleaseAll();
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    PgbCtl->kv_offer_running = false;
+    LWLockRelease(PgbCtl->lock);
+}
+
+void
+pgbully_kv_offer_main(Datum main_arg)
+{
+    KvOfferArgs args;
+
+    memcpy(&args, MyBgworkerEntry->bgw_extra, sizeof(args));
+
+    pqsignal(SIGTERM, die);
+    BackgroundWorkerUnblockSignals();
+
+    if (!pgbully_attach_shmem())
+        return;
+    before_shmem_exit(kv_offer_exit, (Datum) 0);
+
+    BackgroundWorkerInitializeConnectionByOid(args.dboid, args.roleid, 0);
+
+    SetCurrentStatementStartTimestamp();
+    StartTransactionCommand();
+    PushActiveSnapshot(GetTransactionSnapshot());
+    kv_offer_to_leader(args.leader_id, args.leader_version);
+    PopActiveSnapshot();
+    CommitTransactionCommand();
 }
 
 /*

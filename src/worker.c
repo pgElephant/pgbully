@@ -182,6 +182,28 @@ pgbully_main_loop(void)
             pgbully_transport_reset();
         }
 
+        /*
+         * A heartbeat found our membership differs from the leader's.  The
+         * pull, or the push, is done here rather than in the heartbeat call,
+         * which the leader waits on.
+         */
+        if (PgbCtl->member_sync_requested)
+        {
+            int32       sync_leader;
+            int64       sync_term;
+            int64       sync_version;
+
+            LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+            PgbCtl->member_sync_requested = false;
+            sync_leader = PgbCtl->member_sync_leader;
+            sync_term = PgbCtl->member_sync_term;
+            sync_version = PgbCtl->member_sync_version;
+            LWLockRelease(PgbCtl->lock);
+
+            pgbully_membership_on_heartbeat(sync_leader, sync_term,
+                                            sync_version);
+        }
+
         now = GetCurrentTimestamp();
 
         if (!pgbully_enabled)

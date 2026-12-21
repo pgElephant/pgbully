@@ -76,6 +76,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is answered with a higher term, so the sender steps down, pulls the newer
   membership and goes idle.  The worker drops leadership whenever this node
   is not a member (#34).
+- `rpc_heartbeat()` no longer does outbound work while the leader waits for
+  its answer.  It only records what it learned: this node's worker brings
+  the membership into line with the leader's, and a background worker
+  offers a lagging leader the key/value rows it lacks, one offer at a time
+  per node, checking for interrupts and stopping at the first failed call.
+  A slow follower can no longer stall heartbeats to the other members (#38).
 - A new leader takes the newest membership list any reachable member holds
   before it builds a change, so a change it missed is no longer undone
   (#33).

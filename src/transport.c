@@ -1053,8 +1053,9 @@ pgbully_send_kv_discard_batch(const PgbPeer *peer, int n,
 /* -------------------------------------------------------------------------
  * Membership propagation
  *
- * Like the key/value calls, these run in an ordinary backend: the leader's
- * add_node()/remove_node() pushes, and a follower's heartbeat handler pulls.
+ * The leader's add_node()/remove_node() pushes from an ordinary backend; a
+ * follower's worker pulls, when a heartbeat shows its list is stale, and so
+ * does a worker that a peer has refused to follow.
  * ------------------------------------------------------------------------- */
 
 /* Append s to buf as a double-quoted array element. */

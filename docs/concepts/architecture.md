@@ -32,16 +32,21 @@ state is in shared memory and all peer traffic is outbound libpq. Its loop:
 
 1. handles a configuration reload, re-reading the membership and dropping
    cached connections;
-2. stands down if `pgbully.enabled` is off, or stays passive if the node is
-   still waiting to join a running cluster;
-3. snapshots the shared state and acts on its role:
+2. brings the membership into line with the leader's when a heartbeat has
+   found the two differ, pulling the leader's list or handing it ours;
+3. stands down if `pgbully.enabled` is off, stays passive if the node is
+   still waiting to join a running cluster, and drops any leadership and
+   stays idle if the node is not a member;
+4. snapshots the shared state and acts on its role:
     - **leader**: sends a heartbeat to every member each
-      `heartbeat_interval`, and steps down if a member answers with a higher
-      term;
+      `heartbeat_interval`, and steps down if a member answers a heartbeat,
+      or the coordinator announcement that follows an election, with a
+      higher term; it then pulls that member's membership, in case it was
+      removed;
     - **follower** or **waiting**: starts an election once
       `election_timeout` has passed without hearing from a leader;
     - **candidate**: runs the election;
-4. sleeps on its latch until the next deadline, or until a backend wakes it.
+5. sleeps on its latch until the next deadline, or until a backend wakes it.
 
 PostgreSQL restarts the worker 5 seconds after a crash; it rebuilds its view
 from shared memory, the saved term and membership, and the peers.
@@ -77,7 +82,7 @@ receiving node:
 | ping | `rpc_ping()` | returns its id |
 | election | `rpc_election(from)` | if it outranks the sender and takes part, schedules its own election and returns its id |
 | coordinator | `rpc_coordinator(id, term, ...)` | adopts the leader and term if the term is not older and the sender is a member; tells a removed sender to step down |
-| heartbeat | `rpc_heartbeat(id, term, ...)` | refreshes the leader timer, records the leader's versions, and starts catch-up of the membership in either direction |
+| heartbeat | `rpc_heartbeat(id, term, ...)` | refreshes the leader timer, records the leader's versions, and asks the worker to bring the membership into line in either direction; tells a removed sender to step down |
 
 The key/value, log and membership handlers are listed in
 [SQL functions](../user-guide/sql-functions.md#rpc-handlers). Each handler
@@ -89,6 +94,15 @@ A handler also records that the sender is alive. The worker learns of
 liveness only by calling peers, and a follower calls nobody in steady state;
 without this, a follower would report the leader whose heartbeats it is
 receiving as unreachable.
+
+A heartbeat handler does no outbound work of its own. The leader's worker
+calls its members one at a time and waits for each answer, so a handler that
+pulled a membership list, or pushed rows, before answering would hold up the
+heartbeats to every other member. It records what it learned and returns;
+the worker reconciles the membership, and the rows for a leader that is
+behind are offered by a short-lived background worker, `pgbully key/value
+offer`, one at a time per node. That worker needs a free
+`max_worker_processes` slot; if none is free, the next heartbeat tries again.
 
 ## Transport
 

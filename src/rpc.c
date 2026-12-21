@@ -254,6 +254,12 @@ pgbully_rpc_coordinator(PG_FUNCTION_ARGS)
  * follow it; if it equals ours and we are not ourselves leader, refresh the
  * timer.  The returned term lets the sender notice if WE hold a higher term
  * and must step down, or that it was removed and must step down anyway.
+ *
+ * The leader's worker sends heartbeats to its peers one after another and
+ * waits for each answer, so this only records what it learned and returns.
+ * Bringing the membership into line is left to this node's worker, and
+ * handing a lagging leader our newer key/value rows to a background worker
+ * of its own; either may take many round trips.
  */
 Datum
 pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
@@ -333,13 +339,20 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     leader_behind = (leader != PgbCtl->my_node_id && our_kv > leader_kv);
     following = (term == PgbCtl->term && PgbCtl->leader_id == leader &&
                  leader != PgbCtl->my_node_id);
+
+    /* Bring the membership into line with the leader's, either way. */
+    if (following &&
+        (leader_mterm != PgbCtl->member_term ||
+         leader_mversion != PgbCtl->member_version))
+    {
+        PgbCtl->member_sync_requested = true;
+        PgbCtl->member_sync_leader = leader;
+        PgbCtl->member_sync_term = leader_mterm;
+        PgbCtl->member_sync_version = leader_mversion;
+    }
     LWLockRelease(PgbCtl->lock);
 
     wake_worker();
-
-    /* Bring the membership into line with the leader's, either way. */
-    if (following)
-        pgbully_membership_on_heartbeat(leader, leader_mterm, leader_mversion);
 
     /*
      * A leader that won on its node id can still be behind on data -- it may
@@ -347,7 +360,7 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
      * it is missing rather than letting those rows quietly disappear.
      */
     if (leader_behind)
-        pgbully_kv_offer_to_leader(leader, leader_kv);
+        pgbully_kv_offer_start(leader, leader_kv);
 
     PG_RETURN_INT64(cur);
 }

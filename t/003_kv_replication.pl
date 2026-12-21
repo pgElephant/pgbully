@@ -484,6 +484,33 @@ usleep(600_000);    # now the leader advertises the committed version
 is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('open')"),
     'late', 'the follower still pulls it once the transaction has committed');
 
+# ---------------------------------------------------------------------------
+# 11. A heartbeat does not wait for the rows offered to a lagging leader
+# ---------------------------------------------------------------------------
+# A heartbeat advertising version 0 makes node 2 look behind node 1, which
+# offers it every row it holds.  A slow stand-in for rpc_kv_apply() on node 2
+# records each row offered.  The heartbeat must return at once and leave the
+# offer to run on its own.
+rpc_block($n2, 'rpc_kv_apply', $row_args);
+$n2->safe_psql('postgres', q{
+    CREATE TABLE offered (key text);
+    CREATE FUNCTION pgbully.rpc_kv_apply(key text, value text, deleted boolean,
+                                         version bigint, term bigint,
+                                         sender_id integer DEFAULT 0)
+        RETURNS bigint LANGUAGE sql
+        AS 'INSERT INTO offered VALUES ($1); SELECT pg_sleep(0.3); SELECT 0::bigint'});
+my $rows = $n1->safe_psql('postgres', 'SELECT count(*) FROM pgbully.kv');
+cmp_ok($rows, '>=', 5, 'node 1 has rows to offer');
+my $hb_term = $n1->safe_psql('postgres', 'SELECT pgbully.term()');
+my $started = time();
+$n1->safe_psql('postgres', "SELECT pgbully.rpc_heartbeat(2, $hb_term, 0)");
+my $took = time() - $started;
+cmp_ok($took, '<', 1, 'the heartbeat returns without waiting for the offer');
+ok(wait_for($n2, 'SELECT count(*) > 1 FROM offered', 't', 'offer'),
+    'the rows are offered to the leader afterwards');
+$n2->safe_psql('postgres', "DROP FUNCTION pgbully.rpc_kv_apply($row_args)");
+rpc_resume($n2, 'rpc_kv_apply', $row_args);
+
 $_->stop('immediate') for @nodes;
 
 done_testing();

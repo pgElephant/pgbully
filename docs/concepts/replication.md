@@ -140,7 +140,10 @@ local copy.
 Because the highest id wins, a node that was down while the cluster kept
 writing can come back and lead with an older store. A member that sees from
 the heartbeat that the leader is **behind** it pushes the rows the leader is
-missing, stamped with the current term so that the leader accepts them. A
+missing, stamped with the current term so that the leader accepts them. It
+does so from a background worker it starts for the purpose, not in the
+heartbeat call, so the leader's heartbeats to the other members do not wait
+for it. A
 node that was down therefore heals in both directions.
 
 ### Resets

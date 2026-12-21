@@ -154,6 +154,23 @@ typedef struct PgbShared
      */
     bool            election_requested; /* a lower node asked us to run one */
 
+    /*
+     * A heartbeat found this node's membership differs from the leader's.
+     * The heartbeat handler only records it; the worker pulls the leader's
+     * list, or hands the leader ours, outside the leader's call.
+     */
+    bool            member_sync_requested;
+    int32           member_sync_leader;
+    int64           member_sync_term;
+    int64           member_sync_version;
+
+    /*
+     * A background worker is handing the leader the key/value rows it lacks
+     * (kv.c), started at kv_offer_started.  One at a time.
+     */
+    bool            kv_offer_running;
+    TimestampTz     kv_offer_started;
+
     /* Verbose worker logging, toggled by pgbully.set_debug(). */
     bool            debug;
 
@@ -402,9 +419,9 @@ extern PgbRpcResult pgbully_send_kv_discard_batch(const PgbPeer *peer, int n,
                                                   const int64 *versions);
 
 /*
- * Membership propagation (membership.c).  Like the key/value calls these run
- * in an ordinary backend: the leader's add_node()/remove_node() pushes the
- * new list, and a follower whose list is stale pulls the leader's.
+ * Membership propagation (membership.c).  The leader's add_node() and
+ * remove_node() push the new list from an ordinary backend; the worker of a
+ * follower whose list is stale pulls the leader's.
  *
  * pgbully_send_membership() sets *accepted when the peer now holds exactly
  * the list it was sent.  pgbully_fetch_membership() fills out[] (room for
@@ -448,9 +465,12 @@ extern void pgbully_membership_on_heartbeat(int32 leader_id,
 /*
  * Called from the heartbeat handler when the leader advertises a version
  * lower than ours: it took the election on its id, not on how current its
- * store is, so we hand it what it is missing.
+ * store is, so we hand it what it is missing.  pgbully_kv_offer_start()
+ * returns at once and leaves the offer to a background worker, which runs
+ * pgbully_kv_offer_main(); the leader's heartbeat does not wait for it.
  */
-extern void pgbully_kv_offer_to_leader(int32 leader_id, int64 leader_version);
+extern void pgbully_kv_offer_start(int32 leader_id, int64 leader_version);
+PGDLLEXPORT void pgbully_kv_offer_main(Datum main_arg);
 extern PgbRpcResult pgbully_send_ping(const PgbPeer *peer, int32 *peer_id_out);
 extern void pgbully_transport_reset(void);  /* drop all cached connections */
 

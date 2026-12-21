@@ -488,8 +488,8 @@ pgbully_membership_leader_sync(void)
 }
 
 /*
- * Called by rpc_heartbeat() once it has accepted a heartbeat, with the term
- * and version of the leader's list.
+ * Run by the worker after rpc_heartbeat() has accepted a heartbeat carrying
+ * a list other than ours, with the term and version of the leader's list.
  *
  * Behind the leader: pull its list, from the leader itself if we know how to
  * reach it, otherwise from any member that has it -- a member just added may
@@ -534,6 +534,7 @@ pgbully_membership_on_heartbeat(int32 leader_id, int64 l_term, int64 l_version)
         }
         for (i = 0; i < n && !done; i++)
         {
+            CHECK_FOR_INTERRUPTS();
             if (peers[i].node_id != leader_id && peers[i].node_id != my_id)
                 done = pull_from(&peers[i]);
         }
