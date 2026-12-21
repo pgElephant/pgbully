@@ -420,6 +420,7 @@ extern int  pgbully_membership_propagate(int64 member_term,
                                          int64 member_version,
                                          const PgbPeer *old_list, int old_n,
                                          const PgbPeer *new_list, int new_n);
+extern void pgbully_membership_leader_sync(void);
 extern void pgbully_membership_on_heartbeat(int32 leader_id,
                                             int64 member_term,
                                             int64 member_version);

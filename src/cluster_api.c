@@ -417,6 +417,7 @@ pgbully_add_node(PG_FUNCTION_ARGS)
                  errmsg("port %d is out of range 1..65535", port)));
 
     require_leader("add a node");
+    pgbully_membership_leader_sync();
 
     cmd = pgbully_command_begin(PGB_CMD_ADD_NODE, node_id, NULL);
 
@@ -527,6 +528,7 @@ pgbully_remove_node(PG_FUNCTION_ARGS)
 
     require_shmem();
     require_leader("remove a node");
+    pgbully_membership_leader_sync();
 
     cmd = pgbully_command_begin(PGB_CMD_REMOVE_NODE, node_id, NULL);
 

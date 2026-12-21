@@ -416,6 +416,37 @@ pull_from(const PgbPeer *peer)
 }
 
 /*
+ * Before the leader builds a membership change: take the newest list any
+ * reachable member holds.  A node elected after missing the last change
+ * would otherwise build on its old list, and the change -- carrying the new,
+ * higher term -- would replace the newer list everywhere, undoing the change
+ * it missed.  Membership changes are rare, so asking every member is cheap.
+ */
+void
+pgbully_membership_leader_sync(void)
+{
+    PgbPeer    *peers = palloc(sizeof(PgbPeer) * PGBULLY_MAX_NODES);
+    int         n;
+    int32       my_id;
+    int         i;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    n = PgbCtl->npeers;
+    my_id = PgbCtl->my_node_id;
+    memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * n);
+    LWLockRelease(PgbCtl->lock);
+
+    for (i = 0; i < n; i++)
+    {
+        if (!peers[i].in_use || peers[i].node_id == my_id)
+            continue;
+        CHECK_FOR_INTERRUPTS();
+        (void) pull_from(&peers[i]);
+    }
+    pfree(peers);
+}
+
+/*
  * Called by rpc_heartbeat() once it has accepted a heartbeat, with the term
  * and version of the leader's list.
  *

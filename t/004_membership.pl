@@ -211,6 +211,31 @@ is($n4->safe_psql('postgres', 'SELECT pgbully.remove_node(9)'),
     't', 'with the members back, removing node 9 is confirmed');
 all_agree([0, 1, 2, 3], 'final', 1, 3, 4);
 
+# ---------------------------------------------------------------------------
+# 7. A new leader builds on the newest list, not the one it happens to hold
+# ---------------------------------------------------------------------------
+# Node 3 is down while node 1 is removed, then comes back to lead once node
+# 4 stops.  Pushes to node 3 stay blocked, so only its own catch-up before
+# the change can tell it node 1 is gone.
+my $apply_sig = 'pgbully.rpc_membership_apply(bigint, bigint, bigint, integer[], text[])';
+$n3->safe_psql('postgres', "ALTER FUNCTION $apply_sig RENAME TO rpc_membership_apply_off");
+$n3->stop;
+$n4->psql('postgres', 'SELECT pgbully.remove_node(1)');
+$n4->stop;
+$n3->start;
+ok(wait_for($n3, 'SELECT pgbully.is_leader()', 't', 'node 3 leads'),
+    'node 3 leads once node 4 is gone');
+is($n3->safe_psql('postgres', $nodes_sql), expected_nodes(1, 3, 4),
+    'node 3 missed the removal of node 1');
+my $spare = PostgreSQL::Test::Cluster::get_free_port();
+$n3->psql('postgres', "SELECT pgbully.add_node(8, '127.0.0.1', $spare)");
+is($n3->safe_psql('postgres', $nodes_sql),
+    expected_nodes(3, 4) . ",8\@127.0.0.1:$spare",
+    'its change keeps the removal it missed');
+$n3->safe_psql('postgres',
+    'ALTER FUNCTION pgbully.rpc_membership_apply_off(bigint, bigint, bigint, integer[], text[])'
+  . ' RENAME TO rpc_membership_apply');
+
 $_->stop for @nodes;
 
 done_testing();

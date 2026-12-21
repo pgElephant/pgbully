@@ -48,6 +48,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a removed node cannot take the cluster over (#15).
 
 ### Fixed
+- A new leader takes the newest membership list any reachable member holds
+  before it builds a change, so a change it missed is no longer undone
+  (#33).
 - The leader no longer advertises a key/value version whose transaction is
   still open, so a follower that catches up meanwhile cannot mark itself
   complete past a row it could not yet see (#32).
