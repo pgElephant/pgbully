@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- The first key/value read on a lagging follower now sees the rows it just
+  pulled from the leader; it used to answer from before the catch-up (#26).
 - A follower that is behind no longer fails key/value reads in a read-only
   transaction; it answers from its local copy (#27).
 - A non-participating higher-id node (disabled, or not a member) no longer

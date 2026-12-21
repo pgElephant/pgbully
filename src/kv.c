@@ -898,10 +898,15 @@ pgbully_kv_get(PG_FUNCTION_ARGS)
     ensure_seeded();
     freshen();
 
+    /*
+     * Not read_only: freshen() may just have inserted rows, and a read-only
+     * SPI query reuses the snapshot taken before them, so it would not see
+     * them.  A read-write one advances the command counter first.
+     */
     values[0] = PG_GETARG_DATUM(0);
     rc = SPI_execute_with_args(
         "SELECT value FROM pgbully.kv WHERE key = $1 AND NOT deleted",
-        1, types, values, NULL, true, 1);
+        1, types, values, NULL, false, 1);
 
     if (rc == SPI_OK_SELECT && SPI_processed == 1)
     {
@@ -948,10 +953,11 @@ pgbully_kv_exists(PG_FUNCTION_ARGS)
     ensure_seeded();
     freshen();
 
+    /* Not read_only, so the rows freshen() inserted are visible. */
     values[0] = PG_GETARG_DATUM(0);
     rc = SPI_execute_with_args(
         "SELECT 1 FROM pgbully.kv WHERE key = $1 AND NOT deleted",
-        1, types, values, NULL, true, 1);
+        1, types, values, NULL, false, 1);
     found = (rc == SPI_OK_SELECT && SPI_processed == 1);
 
     SPI_finish();
@@ -982,8 +988,9 @@ pgbully_kv_list_keys(PG_FUNCTION_ARGS)
     ensure_seeded();
     freshen();
 
+    /* Not read_only, so the rows freshen() inserted are visible. */
     rc = SPI_execute("SELECT key FROM pgbully.kv"
-                     " WHERE NOT deleted ORDER BY key", true, 0);
+                     " WHERE NOT deleted ORDER BY key", false, 0);
 
     if (rc == SPI_OK_SELECT)
     {

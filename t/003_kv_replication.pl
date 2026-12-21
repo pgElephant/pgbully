@@ -118,6 +118,26 @@ my ($rc, $out, $err) = $n1->psql('postgres',
 is($rc, 0, 'a key/value read works in a read-only transaction')
   or diag($err);
 
+# ---------------------------------------------------------------------------
+# 2. The first read after catching up sees what it caught up
+# ---------------------------------------------------------------------------
+is($n1->safe_psql('postgres', "SELECT coalesce(pgbully.kv_get('ro'), 'stale')"),
+    'missed', 'the first read on a lagging follower returns the missed write');
+
+push_block($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('ro2', 'missed')");
+push_resume($n1);
+usleep(600_000);
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_exists('ro2')"),
+    't', 'and so does the first kv_exists()');
+
+push_block($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('ro3', 'missed')");
+push_resume($n1);
+usleep(600_000);
+like($n1->safe_psql('postgres', 'SELECT pgbully.kv_list_keys()'),
+    qr/"ro3"/, 'and the first kv_list_keys()');
+
 $_->stop('immediate') for @nodes;
 
 done_testing();
