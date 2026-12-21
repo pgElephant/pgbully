@@ -4,7 +4,7 @@
 
 **Leader election, a replicated key/value store and a replicated log, inside PostgreSQL.**
 
-[![CI](https://github.com/pgElephant/pgbully/actions/workflows/ci.yml/badge.svg)](https://github.com/pgElephant/pgbully/actions/workflows/ci.yml)
+[![CI](https://github.com/pgElephant/pgbully/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pgElephant/pgbully/actions/workflows/ci.yml?query=branch%3Amain)
 [![PostgreSQL 15–18](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017%20%7C%2018-336791)](https://www.postgresql.org/)
 [![License](https://img.shields.io/badge/license-PostgreSQL-blue.svg)](LICENSE)
 
