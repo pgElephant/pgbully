@@ -23,7 +23,9 @@ prefix: it is `pgbully.get_cluster_status()`, never
 
 ### `pgbully.init() → boolean`
 
-Re-reads `pgbully.nodes` into shared memory and wakes the election worker.
+Loads the membership into shared memory and wakes the election worker: the
+list saved in `pgbully.members` if the membership has ever been changed at
+runtime, otherwise `pgbully.nodes`.
 Returns `false` with a warning — rather than raising — if the extension is not
 in `shared_preload_libraries` or `pgbully.node_id` is unset.
 
@@ -32,30 +34,56 @@ on every `SIGHUP`.
 
 ### `pgbully.add_node(node_id integer, address text, port integer) → boolean`
 
-Adds a member, or re-points an existing one. The address and port are turned
-into a libpq conninfo, carrying over the `dbname` and `user` already in use by
-the cluster:
+Adds a member, or re-points an existing one. **Run it on the leader**: on a
+follower it raises, naming the leader, exactly like a key/value write. The
+address and port are turned into a libpq conninfo, carrying over the `dbname`
+and `user` already in use by the cluster:
 
 ```sql
 SELECT pgbully.add_node(4, '10.0.0.4', 5432);
 -- conninfo becomes: host='10.0.0.4' port=5432 dbname='app' user='repl'
 ```
 
-An election is triggered afterwards, since a new higher-id member should take
-over immediately.
+The leader numbers the new list with its term and the next membership
+version, saves it, and pushes it to every member. It returns `true` once a
+majority of the new list — the leader included — holds it. Short of a
+majority it returns `false` with a `WARNING`, and
+`pgbully.get_command_status()` lists the change as `proposed`: it is in effect
+on the leader and on the members that received it, and the rest pick it up
+from the leader's heartbeats when they are reachable again.
 
-> **The change is not persistent.** `pgbully.nodes` remains the source of
-> truth, and the next configuration reload restores it. Add the node to the
-> GUC as well to make it permanent. A `NOTICE` says so on every call.
+If the new member outranks the leader, an election follows so it can take
+over.
+
+Membership is persistent and leader-owned:
+
+- **Saved.** Every node writes the list it holds to `pgbully.members` in the
+  data directory, and reads it back on startup. `pgbully.nodes` only seeds the
+  list a node starts with; once the membership has been changed at runtime,
+  editing `pgbully.nodes` and reloading no longer changes it.
+- **Caught up.** The leader advertises the term and version of its list on
+  every heartbeat. A member that was down while the list changed pulls the
+  current one when it is back; a member holding a *newer* list — because the
+  leader itself was down — hands it to the leader.
+- **Agreed.** Once caught up, `pgbully.get_nodes()` and
+  `pgbully.get_nodes_from_raft()` list the same members on every node.
 
 Raises on a non-positive id, an empty address, a port outside 1–65535, or a
 cluster already holding the maximum of 64 nodes.
 
 ### `pgbully.remove_node(node_id integer) → boolean`
 
-Drops a member from shared memory. Returns `false` with a warning if the node
-was not a member; raises if you try to remove the local node. If the removed
-node was the leader, an election starts at once. Not persistent, as above.
+Drops a member. Leader only, propagated and confirmed like
+`pgbully.add_node()`. The node removed is sent the new list as well, so it
+learns that it is out: its worker goes idle and it stops taking part. Returns
+`false` with a warning if the node was not a member; raises if you try to
+remove the leader itself.
+
+A member ignores election messages from a node that is not in its list, so a
+node removed while it was down cannot take the cluster over when it comes
+back. It still believes in its old list, though, and may report itself as
+leader of it; set `pgbully.enabled = off` on it, or delete its
+`pgbully.members`, before bringing it back.
 
 ---
 
@@ -603,4 +631,4 @@ a `NULL` value, and `pgbully.kv_delete(NULL)` returns `false`.
 | No leader | `pgbully.leader()` → `NULL` | `pgbully.get_leader()` → `0` |
 | Internal `waiting` state | `pgbully.state()` → `waiting` | `state` → `candidate` |
 | Membership shape | `id:conninfo` | `(node_id, address, port)` |
-| Membership changes | edit `pgbully.nodes`, reload | `pgbully.add_node()`, non-persistent |
+| Membership changes | `pgbully.nodes` seeds the list | `pgbully.add_node()` / `remove_node()` on the leader, persisted |

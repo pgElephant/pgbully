@@ -190,18 +190,20 @@ is($n1->safe_psql('postgres', q{
 # ---------------------------------------------------------------------------
 # 5. Runtime membership changes
 # ---------------------------------------------------------------------------
-is($n1->safe_psql('postgres', "SELECT pgbully.add_node(7, '10.99.0.7', 5432)"),
+# Membership changes run on the leader, node 2.  Node 7 does not exist, but
+# nodes 1 and 2 are a majority of the three.
+is($n2->safe_psql('postgres', "SELECT pgbully.add_node(7, '10.99.0.7', 5432)"),
     't', 'pgbully.add_node() accepts a new member');
-is($n1->safe_psql('postgres',
+is($n2->safe_psql('postgres',
         'SELECT address || $$:$$ || port FROM pgbully.get_nodes() WHERE node_id = 7'),
     '10.99.0.7:5432', 'the synthesized conninfo round-trips');
-is($n1->safe_psql('postgres', 'SELECT pgbully.remove_node(7)'),
+is($n2->safe_psql('postgres', 'SELECT pgbully.remove_node(7)'),
     't', 'pgbully.remove_node() drops it again');
-is($n1->safe_psql('postgres', 'SELECT count(*) FROM pgbully.get_nodes()'),
+is($n2->safe_psql('postgres', 'SELECT count(*) FROM pgbully.get_nodes()'),
     '2', 'membership is back to two nodes');
 
-# The local node may not remove itself.
-isnt(sqlstate_of($n1, 'PERFORM pgbully.remove_node(1)'), 'no-error',
+# The leader may not remove itself.
+isnt(sqlstate_of($n2, 'PERFORM pgbully.remove_node(2)'), 'no-error',
     'a node cannot remove itself');
 
 # ---------------------------------------------------------------------------
@@ -408,12 +410,12 @@ SELECT count(*) FROM pgbully.get_command_status()
 WHERE queued OR client_id IS NULL
 SQL
     '0', 'nothing is left queued, and every command has a client id');
-is($n1->safe_psql('postgres', <<'SQL'),
+is($n2->safe_psql('postgres', <<'SQL'),
 SELECT string_agg(command_type || ':' || node_id || ':' || status, ',' ORDER BY command_id)
 FROM pgbully.get_command_status()
 WHERE command_type IN ('add_node', 'remove_node')
 SQL
-    'add_node:7:applied,remove_node:7:applied,remove_node:1:failed',
+    'add_node:7:applied,remove_node:7:applied,remove_node:2:failed',
     'membership changes are listed with their node and outcome');
 
 is($n1->safe_psql('postgres', <<'SQL'),

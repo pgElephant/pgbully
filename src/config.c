@@ -190,8 +190,14 @@ check_nodes(char **newval, void **extra, GucSource source)
 }
 
 /*
- * Re-parse pgbully.nodes and publish the result into shared memory.  Called
- * by the worker at startup and after a configuration reload.
+ * Publish the membership into shared memory.  Called by the worker at
+ * startup and after a configuration reload, and by pgbully.init().
+ *
+ * pgbully.nodes only seeds the list.  Once the leader has changed the
+ * membership at runtime the list lives in pgbully.members (membership.c):
+ * a node that holds such a list keeps it, and a node starting up reads it
+ * back from the file.  Only a node that has never had its membership changed
+ * re-reads pgbully.nodes.
  */
 void
 pgbully_load_peers(void)
@@ -199,33 +205,66 @@ pgbully_load_peers(void)
     PgbPeer    *parsed;
     char       *err = NULL;
     int         n;
+    int64       mterm = 0;
+    int64       mversion = 0;
+    bool        held;
+    const char *source = "pgbully.nodes";
 
     if (PgbCtl == NULL)
         return;
 
-    parsed = (PgbPeer *) palloc0(sizeof(PgbPeer) * PGBULLY_MAX_NODES);
-    n = pgbully_parse_nodes(pgbully_nodes_raw, parsed, PGBULLY_MAX_NODES, &err);
-
-    if (n < 0)
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    held = (PgbCtl->member_term > 0 || PgbCtl->member_version > 0);
+    if (held)
     {
-        ereport(WARNING,
-                (errmsg("pgbully: ignoring invalid pgbully.nodes: %s",
-                        err ? err : "parse error")));
-        pfree(parsed);
+        PgbCtl->my_node_id = pgbully_node_id;
+        n = PgbCtl->npeers;
+        mversion = PgbCtl->member_version;
+    }
+    LWLockRelease(PgbCtl->lock);
+
+    if (held)
+    {
+        ereport(LOG,
+                (errmsg("pgbully: keeping membership version " INT64_FORMAT
+                        "; pgbully.nodes only seeds the initial list",
+                        mversion)));
         return;
+    }
+
+    parsed = (PgbPeer *) palloc0(sizeof(PgbPeer) * PGBULLY_MAX_NODES);
+    if (pgbully_membership_load(parsed, &n, &mterm, &mversion))
+        source = "pgbully.members";
+    else
+    {
+        n = pgbully_parse_nodes(pgbully_nodes_raw, parsed, PGBULLY_MAX_NODES,
+                                &err);
+        if (n < 0)
+        {
+            ereport(WARNING,
+                    (errmsg("pgbully: ignoring invalid pgbully.nodes: %s",
+                            err ? err : "parse error")));
+            pfree(parsed);
+            return;
+        }
+        mterm = 0;
+        mversion = 0;
     }
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     memset(PgbCtl->peers, 0, sizeof(PgbCtl->peers));
     memcpy(PgbCtl->peers, parsed, sizeof(PgbPeer) * n);
     PgbCtl->npeers = n;
+    PgbCtl->member_term = mterm;
+    PgbCtl->member_version = mversion;
     PgbCtl->my_node_id = pgbully_node_id;
     LWLockRelease(PgbCtl->lock);
 
     pfree(parsed);
 
-    ereport(LOG, (errmsg("pgbully: loaded %d cluster node(s), this node is %d",
-                         n, pgbully_node_id)));
+    ereport(LOG, (errmsg("pgbully: loaded %d cluster node(s) from %s, "
+                         "this node is %d",
+                         n, source, pgbully_node_id)));
 }
 
 void

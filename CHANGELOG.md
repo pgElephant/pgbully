@@ -19,6 +19,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `pgbully.kv_pending` table until the leader commits or rolls back.
   `get_command_status()` gains `version`, `acked` and `needed` columns and
   follows each write to its outcome (#14).
+- Cluster membership is leader-owned, versioned and persisted.
+  `add_node()` and `remove_node()` run on the leader only, push the new list
+  to every member and return true once a majority holds it; a member that
+  was down picks the list up from the leader's heartbeats, and every node
+  keeps it in `pgbully.members` in the data directory, so `pgbully.nodes`
+  only seeds the initial list (#15).
 - The `endpoint_hashkv`, `snapshot_status` and `watch_status` views, which
   complete the etcd-style set (#6).
 - `pgbully.get_command_status()` lists recent key/value writes and membership
@@ -26,6 +32,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the rows applied from the leader (#9).
 - `pgbully.kv_put_local()` and `pgbully.kv_delete_local()` change one node's
   copy of the store without replicating (#8).
+
+### Changed
+- `add_node()` and `remove_node()` raise on a follower.  `rpc_heartbeat()`
+  carries the leader's membership term and version, and a member ignores
+  coordinator and heartbeat messages from a node that is not in its list, so
+  a removed node cannot take the cluster over (#15).
 
 ### Fixed
 - The leader no longer advertises a key/value version whose transaction is

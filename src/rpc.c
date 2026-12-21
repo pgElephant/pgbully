@@ -183,7 +183,13 @@ pgbully_rpc_coordinator(PG_FUNCTION_ARGS)
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     mark_peer_seen(leader);
-    if (term >= PgbCtl->term && leader != PgbCtl->my_node_id)
+
+    /*
+     * A node that is not a member -- one removed while it was down, still
+     * holding the old list -- must not take over the cluster.
+     */
+    if (term >= PgbCtl->term && leader != PgbCtl->my_node_id &&
+        pgbully_is_member(leader))
     {
         if (term > PgbCtl->term)
             pgbully_set_term(term);
@@ -221,13 +227,40 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
     int64       term = PG_GETARG_INT64(1);
     int64       leader_kv = PG_ARGISNULL(2) ? 0 : PG_GETARG_INT64(2);
     int64       leader_log = (PG_NARGS() < 4 || PG_ARGISNULL(3)) ? 0 : PG_GETARG_INT64(3);
+    int64       leader_mterm = 0;
+    int64       leader_mversion = 0;
     int64       cur;
     int64       our_kv;
     bool        leader_behind;
+    bool        following;
 
     require_shmem();
 
+    /* The membership term and version the leader holds (membership.c). */
+    if (PG_NARGS() > 5 && !PG_ARGISNULL(4) && !PG_ARGISNULL(5))
+    {
+        leader_mterm = PG_GETARG_INT64(4);
+        leader_mversion = PG_GETARG_INT64(5);
+    }
+
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+
+    /*
+     * Ignore a sender that is not a member, unless its membership is newer
+     * than ours: then it is a member just added that we have not heard about
+     * yet, and following it lets us pull the list that names it.  A node
+     * removed while it was down holds an older list and is ignored.
+     */
+    if (leader != PgbCtl->my_node_id && !pgbully_is_member(leader) &&
+        !pgbully_membership_newer(leader_mterm, leader_mversion,
+                                  PgbCtl->member_term,
+                                  PgbCtl->member_version))
+    {
+        cur = PgbCtl->term;
+        LWLockRelease(PgbCtl->lock);
+        PG_RETURN_INT64(cur);
+    }
+
     PgbCtl->heartbeats_recv++;
     mark_peer_seen(leader);
 
@@ -262,9 +295,15 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
 
     cur = PgbCtl->term;
     leader_behind = (leader != PgbCtl->my_node_id && our_kv > leader_kv);
+    following = (term == PgbCtl->term && PgbCtl->leader_id == leader &&
+                 leader != PgbCtl->my_node_id);
     LWLockRelease(PgbCtl->lock);
 
     wake_worker();
+
+    /* Bring the membership into line with the leader's, either way. */
+    if (following)
+        pgbully_membership_on_heartbeat(leader, leader_mterm, leader_mversion);
 
     /*
      * A leader that won on its node id can still be behind on data -- it may

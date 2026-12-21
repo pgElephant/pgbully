@@ -201,6 +201,20 @@ typedef struct PgbShared
     int32           npeers;
     PgbPeer         peers[PGBULLY_MAX_NODES];
 
+    /*
+     * Which version of the membership above this node holds (membership.c).
+     * The leader numbers each list it makes with its term and the next
+     * version; a list is newer when its term is higher, or its term is the
+     * same and its version is higher.  (0, 0) means the list was seeded from
+     * configuration and has never been changed at runtime.
+     *
+     * members_changed tells the worker to drop its cached connections, since
+     * a member may have been re-pointed at a new address.
+     */
+    int64           member_term;
+    int64           member_version;
+    bool            members_changed;
+
     /* counters (monitoring only) */
     int64           elections_started;
     int64           elections_won;
@@ -273,6 +287,8 @@ extern PgbRpcResult pgbully_send_coordinator(const PgbPeer *peer,
 extern PgbRpcResult pgbully_send_heartbeat(const PgbPeer *peer,
                                            int32 leader_id, int64 term,
                                            int64 kv_version, int64 log_index,
+                                           int64 member_term,
+                                           int64 member_version,
                                            int64 *peer_term_out);
 
 /*
@@ -323,6 +339,45 @@ extern int  pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
                                    int64 *higher_term);
 extern PgbRpcResult pgbully_send_kv_discard(const PgbPeer *peer,
                                             const char *key, int64 version);
+
+/*
+ * Membership propagation (membership.c).  Like the key/value calls these run
+ * in an ordinary backend: the leader's add_node()/remove_node() pushes the
+ * new list, and a follower whose list is stale pulls the leader's.
+ *
+ * pgbully_send_membership() sets *accepted when the peer now holds exactly
+ * the list it was sent.  pgbully_fetch_membership() fills out[] (room for
+ * PGBULLY_MAX_NODES entries) and returns PGB_RPC_DECLINED if the peer sent
+ * no list at all.
+ */
+extern PgbRpcResult pgbully_send_membership(const PgbPeer *peer,
+                                            int64 sender_term,
+                                            int64 member_term,
+                                            int64 member_version,
+                                            const PgbPeer *list, int n,
+                                            bool *accepted);
+extern PgbRpcResult pgbully_fetch_membership(const PgbPeer *peer,
+                                             int64 *member_term,
+                                             int64 *member_version,
+                                             PgbPeer *out, int *n);
+
+/* ---- membership.c ---- */
+extern bool pgbully_membership_newer(int64 term_a, int64 version_a,
+                                     int64 term_b, int64 version_b);
+extern bool pgbully_membership_load(PgbPeer *out, int *n,
+                                    int64 *member_term,
+                                    int64 *member_version);
+extern bool pgbully_membership_install(int64 member_term,
+                                       int64 member_version,
+                                       const PgbPeer *list, int n);
+extern bool pgbully_is_member(int32 node_id);   /* caller holds lock */
+extern int  pgbully_membership_propagate(int64 member_term,
+                                         int64 member_version,
+                                         const PgbPeer *old_list, int old_n,
+                                         const PgbPeer *new_list, int new_n);
+extern void pgbully_membership_on_heartbeat(int32 leader_id,
+                                            int64 member_term,
+                                            int64 member_version);
 
 /* ---- kv.c ---- */
 

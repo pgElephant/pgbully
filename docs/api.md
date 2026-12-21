@@ -145,13 +145,15 @@ directly**. They are revoked from `PUBLIC` on install.
 | `pgbully.rpc_ping` | `()` | `integer` | liveness probe → this node's id |
 | `pgbully.rpc_election` | `(from_id integer)` | `integer` | a lower node is electing; triggers our own election |
 | `pgbully.rpc_coordinator` | `(leader_id integer, term bigint)` | `bigint` | leader announcement → our (possibly updated) term |
-| `pgbully.rpc_heartbeat` | `(leader_id integer, term bigint, kv_version bigint, log_index bigint)` | `bigint` | leader heartbeat → our (possibly updated) term |
+| `pgbully.rpc_heartbeat` | `(leader_id integer, term bigint, kv_version bigint, log_index bigint, member_term bigint, member_version bigint)` | `bigint` | leader heartbeat → our (possibly updated) term |
 | `pgbully.rpc_kv_apply` | `(key text, value text, deleted boolean, version bigint, term bigint)` | `bigint` | one replicated key/value row → our store version |
 | `pgbully.rpc_kv_stage` | `(key text, value text, deleted boolean, version bigint, term bigint)` | `bigint` | hold an uncommitted write, invisible, until the leader commits or discards it → our term, or `NULL` if the row predates a reset here |
 | `pgbully.rpc_kv_discard` | `(key text, version bigint)` | `boolean` | the leader rolled back a held write → whether it was here |
 | `pgbully.rpc_kv_since` | `(from_version bigint)` | `setof record` | rows applied after `from_version`, for a peer catching up; a `kv_reset()` made since then comes first, as a row with an empty key |
 | `pgbully.rpc_log_apply` | `(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint)` | `bigint` | one log entry → our last index, or `NULL` if refused as coming from an older term |
 | `pgbully.rpc_log_since` | `(from_index bigint)` | `setof record` | entries after `from_index`, for a peer catching up or a new leader filling its log |
+| `pgbully.rpc_membership_apply` | `(sender_term bigint, member_term bigint, member_version bigint, node_ids integer[], conninfos text[])` | `boolean` | a membership list from the leader → whether we now hold exactly that list |
+| `pgbully.rpc_membership` | `()` | `setof record` | our membership as `(member_term, member_version, node_id, conninfo)`, for a peer catching up |
 
 The `bigint` returned by `rpc_coordinator` / `rpc_heartbeat` is the receiver's
 current term, which lets a leader detect that it has been superseded and step
@@ -163,6 +165,15 @@ is behind pulls what it missed with `rpc_kv_since`; a follower that is *ahead*
 — because it led while this leader was down — pushes what the leader is
 missing with `rpc_kv_apply`. See
 [cluster-api.md](cluster-api.md#the-keyvalue-store).
+
+It carries the term and version of the leader's membership list as well, by
+name (`member_term => …, member_version => …`). A follower holding an older
+list pulls the leader's with `rpc_membership`; one holding a newer list
+offers it to the leader with `rpc_membership_apply`. A member ignores a
+heartbeat from a node that is not in its list unless that node advertises a
+newer list, and ignores a coordinator message from a non-member outright, so
+a node removed while it was down cannot take over when it returns. See
+[cluster-api.md](cluster-api.md#pgbullyadd_nodenode_id-integer-address-text-port-integer--boolean).
 
 ---
 
@@ -181,7 +192,7 @@ that role is not a superuser:
 GRANT EXECUTE ON FUNCTION pgbully.rpc_ping()                       TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_election(integer)            TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_coordinator(integer, bigint) TO repl;
-GRANT EXECUTE ON FUNCTION pgbully.rpc_heartbeat(integer, bigint, bigint, bigint) TO repl;
+GRANT EXECUTE ON FUNCTION pgbully.rpc_heartbeat(integer, bigint, bigint, bigint, bigint, bigint) TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_kv_apply(text, text, boolean, bigint, bigint) TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_kv_stage(text, text, boolean, bigint, bigint) TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_kv_discard(text, bigint)     TO repl;
@@ -189,4 +200,6 @@ GRANT EXECUTE ON FUNCTION pgbully.rpc_kv_since(bigint)             TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint) TO repl;
 GRANT EXECUTE ON FUNCTION pgbully.rpc_log_since(bigint)            TO repl;
 GRANT SELECT, INSERT, UPDATE ON pgbully.log TO repl;
+GRANT EXECUTE ON FUNCTION pgbully.rpc_membership_apply(bigint, bigint, bigint, integer[], text[]) TO repl;
+GRANT EXECUTE ON FUNCTION pgbully.rpc_membership()                 TO repl;
 ```

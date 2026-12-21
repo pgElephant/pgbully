@@ -33,6 +33,10 @@
  *   no leader       this API reports leader id 0 when no leader is known,
  *                   where pgbully.leader() returns NULL.
  *
+ *   membership      pgbully.add_node() and pgbully.remove_node() run on
+ *                   the leader only; the new list is persisted and
+ *                   propagated by membership.c.
+ *
  * The interface also covers log replication and a key/value store.  pgBully
  * elects a leader and nothing else, so it carries neither.  Those functions
  * are absent rather than present-and-refusing: a caller that needs replicated
@@ -268,15 +272,114 @@ pgbully_compat_init(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Refuse a membership change on a follower, naming the leader.  The same
+ * shape as the key/value store's check, so a caller can treat both alike.
+ */
+static void
+require_leader(const char *what)
+{
+    int32       leader;
+    bool        is_leader;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    is_leader = (PgbCtl->state == PGB_LEADER &&
+                 PgbCtl->leader_id == PgbCtl->my_node_id);
+    leader = PgbCtl->leader_id;
+    LWLockRelease(PgbCtl->lock);
+
+    if (is_leader)
+        return;
+
+    if (leader == PGBULLY_NO_LEADER)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("cannot %s: this node is not the leader and no "
+                        "leader is known", what),
+                 errhint("Wait for an election to settle, then retry.")));
+
+    ereport(ERROR,
+            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+             errmsg("cannot %s: this node is not the leader", what),
+             errdetail("Node %d currently leads the cluster.", leader),
+             errhint("Membership changes must be issued on the leader.")));
+}
+
+/*
+ * Carry out a membership change on the leader: install new_list as the next
+ * version, push it to the members, and report whether a majority of the new
+ * list holds it.  old_list is the membership before the change.
+ *
+ * Caller holds PgbCtl->lock exclusively; it is released here.  Raises if
+ * this node lost the leadership in the meantime.
+ */
+static bool
+commit_membership(int64 cmd, const char *what,
+                  PgbPeer *old_list, int old_n,
+                  PgbPeer *new_list, int new_n, bool reelect)
+{
+    int64       term;
+    int64       version;
+    bool        saved;
+    int         acks;
+    int         need;
+
+    if (PgbCtl->state != PGB_LEADER ||
+        PgbCtl->leader_id != PgbCtl->my_node_id)
+    {
+        LWLockRelease(PgbCtl->lock);
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, "not the leader");
+        require_leader(what);
+    }
+
+    term = PgbCtl->term;
+    version = PgbCtl->member_version + 1;
+    saved = pgbully_membership_install(term, version, new_list, new_n);
+
+    /* A new member that outranks us should take over. */
+    if (reelect)
+        PgbCtl->election_requested = true;
+    LWLockRelease(PgbCtl->lock);
+
+    wake_worker();
+
+    if (!saved)
+        ereport(WARNING,
+                (errmsg("pgbully: could not save the new membership"),
+                 errdetail("It is in effect, but a restart would lose it on "
+                           "this node.")));
+
+    acks = pgbully_membership_propagate(term, version, old_list, old_n,
+                                        new_list, new_n);
+    need = new_n / 2 + 1;
+
+    if (acks < need)
+    {
+        pgbully_command_finish(cmd, PGB_CMD_PROPOSED,
+                               "not confirmed by a majority");
+        ereport(WARNING,
+                (errmsg("pgbully: membership version " INT64_FORMAT
+                        " reached %d of %d node(s), short of a majority",
+                        version, acks, new_n),
+                 errdetail("It is in effect here; members that missed it "
+                           "pick it up from the leader's heartbeats.")));
+        return false;
+    }
+
+    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
+    return true;
+}
+
+/*
  * pgbully.add_node(node_id, address, port) -> boolean
  *
- * Adds (or re-points) a peer in shared memory, synthesizing a conninfo from
- * the address and port.  Any dbname/user already in use for the cluster is
+ * Leader only.  Adds (or re-points) a member, synthesizing a conninfo from
+ * the address and port; any dbname/user already in use for the cluster is
  * carried over so the new entry is dialable without further configuration.
  *
- * The change takes effect at once but is *not* persistent: pgbully.nodes
- * remains the source of truth and a configuration reload restores it.  A
- * NOTICE says so rather than leaving the operator to discover it.
+ * The new membership is saved, pushed to every member, and true is returned
+ * once a majority of the new list holds it.  Short of a majority the change
+ * stays in effect on the leader, a WARNING says so, and false is returned;
+ * the members that missed it catch up from the leader's heartbeats.
  */
 Datum
 pgbully_add_node(PG_FUNCTION_ARGS)
@@ -289,9 +392,12 @@ pgbully_add_node(PG_FUNCTION_ARGS)
     char       *template = NULL;
     char       *dbname = NULL;
     char       *user = NULL;
+    PgbPeer    *old_list;
+    PgbPeer    *new_list;
+    int         old_n = 0;
+    int         new_n;
     int         slot = -1;
     int         i;
-    bool        replaced = false;
     int64       cmd;
 
     require_shmem();
@@ -308,6 +414,8 @@ pgbully_add_node(PG_FUNCTION_ARGS)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("port %d is out of range 1..65535", port)));
+
+    require_leader("add a node");
 
     cmd = pgbully_command_begin(PGB_CMD_ADD_NODE, node_id, NULL);
 
@@ -343,43 +451,34 @@ pgbully_add_node(PG_FUNCTION_ARGS)
     if (user != NULL)
         append_conninfo_kv(&conninfo, "user", user);
 
-    if (conninfo.len >= PGBULLY_CONNINFO_LEN)
+    if (conninfo.len >= PGBULLY_CONNINFO_LEN || strchr(conninfo.data, '\n'))
     {
-        pgbully_command_finish(cmd, PGB_CMD_FAILED, "conninfo is too long");
+        pgbully_command_finish(cmd, PGB_CMD_FAILED, "invalid conninfo");
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("synthesized conninfo for node %d is too long (max %d)",
-                        node_id, PGBULLY_CONNINFO_LEN - 1)));
+                 errmsg("synthesized conninfo for node %d is invalid or too "
+                        "long (max %d)", node_id, PGBULLY_CONNINFO_LEN - 1)));
     }
+
+    old_list = palloc0(sizeof(PgbPeer) * PGBULLY_MAX_NODES);
+    new_list = palloc0(sizeof(PgbPeer) * PGBULLY_MAX_NODES);
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
 
     for (i = 0; i < PgbCtl->npeers; i++)
     {
-        if (PgbCtl->peers[i].in_use && PgbCtl->peers[i].node_id == node_id)
-        {
-            slot = i;
-            replaced = true;
-            break;
-        }
+        if (!PgbCtl->peers[i].in_use)
+            continue;
+        if (PgbCtl->peers[i].node_id == node_id)
+            slot = old_n;
+        old_list[old_n++] = PgbCtl->peers[i];
     }
+    memcpy(new_list, old_list, sizeof(PgbPeer) * old_n);
+    new_n = old_n;
 
     if (slot < 0)
     {
-        /* Reuse a freed slot before growing the array. */
-        for (i = 0; i < PgbCtl->npeers; i++)
-        {
-            if (!PgbCtl->peers[i].in_use)
-            {
-                slot = i;
-                break;
-            }
-        }
-    }
-
-    if (slot < 0)
-    {
-        if (PgbCtl->npeers >= PGBULLY_MAX_NODES)
+        if (new_n >= PGBULLY_MAX_NODES)
         {
             LWLockRelease(PgbCtl->lock);
             pgbully_command_finish(cmd, PGB_CMD_FAILED,
@@ -390,51 +489,48 @@ pgbully_add_node(PG_FUNCTION_ARGS)
                             "maximum of %d nodes",
                             node_id, PGBULLY_MAX_NODES)));
         }
-        slot = PgbCtl->npeers++;
+        slot = new_n++;
     }
 
-    memset(&PgbCtl->peers[slot], 0, sizeof(PgbPeer));
-    PgbCtl->peers[slot].node_id = node_id;
-    strlcpy(PgbCtl->peers[slot].conninfo, conninfo.data, PGBULLY_CONNINFO_LEN);
-    PgbCtl->peers[slot].in_use = true;
-    PgbCtl->peers[slot].reachable = false;
-    PgbCtl->peers[slot].last_seen = 0;
-
-    /* A new member may outrank the incumbent, so re-run the election. */
-    PgbCtl->election_requested = true;
-
-    LWLockRelease(PgbCtl->lock);
+    memset(&new_list[slot], 0, sizeof(PgbPeer));
+    new_list[slot].node_id = node_id;
+    strlcpy(new_list[slot].conninfo, conninfo.data, PGBULLY_CONNINFO_LEN);
+    new_list[slot].in_use = true;
 
     pfree(conninfo.data);
-    wake_worker();
-    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
 
-    ereport(NOTICE,
-            (errmsg("pgbully: node %d %s in shared memory",
-                    node_id, replaced ? "updated" : "added"),
-             errhint("Add the node to pgbully.nodes as well; this change does "
-                     "not survive a configuration reload.")));
-
-    PG_RETURN_BOOL(true);
+    PG_RETURN_BOOL(commit_membership(cmd, "add a node",
+                                     old_list, old_n, new_list, new_n,
+                                     node_id > PgbCtl->my_node_id));
 }
 
 /*
  * pgbully.remove_node(node_id) -> boolean
  *
- * Drops a peer from shared memory.  Like pgbully.add_node(), this is a
- * runtime change only.  Returns false if the node was not a member.
+ * Leader only.  Drops a member and propagates the change like
+ * pgbully.add_node(); the member removed is told too, so it stops taking
+ * part.  Returns false if the node was not a member.  The leader cannot
+ * remove itself.
  */
 Datum
 pgbully_remove_node(PG_FUNCTION_ARGS)
 {
     int32       node_id = PG_GETARG_INT32(0);
+    PgbPeer    *old_list;
+    PgbPeer    *new_list;
+    int         old_n = 0;
+    int         new_n = 0;
     bool        found = false;
     int         i;
     int64       cmd;
 
     require_shmem();
+    require_leader("remove a node");
 
     cmd = pgbully_command_begin(PGB_CMD_REMOVE_NODE, node_id, NULL);
+
+    old_list = palloc0(sizeof(PgbPeer) * PGBULLY_MAX_NODES);
+    new_list = palloc0(sizeof(PgbPeer) * PGBULLY_MAX_NODES);
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
 
@@ -451,44 +547,27 @@ pgbully_remove_node(PG_FUNCTION_ARGS)
 
     for (i = 0; i < PgbCtl->npeers; i++)
     {
-        if (PgbCtl->peers[i].in_use && PgbCtl->peers[i].node_id == node_id)
-        {
-            memset(&PgbCtl->peers[i], 0, sizeof(PgbPeer));
+        if (!PgbCtl->peers[i].in_use)
+            continue;
+        old_list[old_n++] = PgbCtl->peers[i];
+        if (PgbCtl->peers[i].node_id == node_id)
             found = true;
-            break;
-        }
+        else
+            new_list[new_n++] = PgbCtl->peers[i];
     }
-
-    /* Shrink the array if the tail is now unused. */
-    while (PgbCtl->npeers > 0 && !PgbCtl->peers[PgbCtl->npeers - 1].in_use)
-        PgbCtl->npeers--;
-
-    /* Losing the leader means we need a new one immediately. */
-    if (found && node_id == PgbCtl->leader_id)
-    {
-        PgbCtl->leader_id = PGBULLY_NO_LEADER;
-        PgbCtl->election_requested = true;
-    }
-
-    LWLockRelease(PgbCtl->lock);
 
     if (!found)
     {
+        LWLockRelease(PgbCtl->lock);
         pgbully_command_finish(cmd, PGB_CMD_FAILED, "node is not a member");
         ereport(WARNING,
                 (errmsg("pgbully: node %d is not a member", node_id)));
         PG_RETURN_BOOL(false);
     }
 
-    wake_worker();
-    pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
-
-    ereport(NOTICE,
-            (errmsg("pgbully: node %d removed from shared memory", node_id),
-             errhint("Remove the node from pgbully.nodes as well; this change "
-                     "does not survive a configuration reload.")));
-
-    PG_RETURN_BOOL(true);
+    PG_RETURN_BOOL(commit_membership(cmd, "remove a node",
+                                     old_list, old_n, new_list, new_n,
+                                     false));
 }
 
 /* -------------------------------------------------------------------------

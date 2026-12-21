@@ -166,6 +166,18 @@ pgbully_main_loop(void)
             member_warned = false;
         }
 
+        /*
+         * A membership change may have re-pointed a member at a new address;
+         * drop the cached connections so the next call dials the new one.
+         */
+        if (PgbCtl->members_changed)
+        {
+            LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+            PgbCtl->members_changed = false;
+            LWLockRelease(PgbCtl->lock);
+            pgbully_transport_reset();
+        }
+
         now = GetCurrentTimestamp();
 
         if (!pgbully_enabled)
@@ -397,6 +409,8 @@ send_heartbeats(void)
     int64       term;
     int64       kv_version;
     int64       log_index;
+    int64       member_term;
+    int64       member_version;
     bool        step_down = false;
     int64       observed_term = 0;
     int         sent = 0;
@@ -411,6 +425,9 @@ send_heartbeats(void)
      */
     kv_version = pgbully_kv_advertised();
     log_index = PgbCtl->log_index;
+    /* Likewise the membership: a follower with an older list pulls ours. */
+    member_term = PgbCtl->member_term;
+    member_version = PgbCtl->member_version;
     npeers = PgbCtl->npeers;
     memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);
     LWLockRelease(PgbCtl->lock);
@@ -426,7 +443,8 @@ send_heartbeats(void)
         CHECK_FOR_INTERRUPTS();
 
         rc = pgbully_send_heartbeat(&peers[i], my_id, term, kv_version,
-                                    log_index, &peer_term);
+                                    log_index, member_term, member_version,
+                                    &peer_term);
         update_peer_status(peers[i].node_id, rc == PGB_RPC_OK);
 
         if (rc == PGB_RPC_OK)

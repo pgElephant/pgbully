@@ -115,13 +115,18 @@ too high delays failover.
 | everything else | Edit / `ALTER SYSTEM`, then `SELECT pg_reload_conf()` |
 
 After a reload, pgBully re-parses `pgbully.nodes` and discards cached peer
-connections so new conninfo strings take effect immediately.
+connections so new conninfo strings take effect immediately — as long as the
+membership has never been changed at runtime.
 
-Two things are not GUCs. `pgbully.set_debug()` toggles verbose worker logging
-at runtime, and `pgbully.add_node()` / `pgbully.remove_node()` change
-membership in shared memory without a reload — but `pgbully.nodes` remains the
-source of truth, so the next reload overwrites them. See
-[cluster-api.md](cluster-api.md).
+`pgbully.nodes` only seeds the membership. `pgbully.add_node()` and
+`pgbully.remove_node()`, run on the leader, change it for the whole cluster
+and every node saves the result in `pgbully.members` in the data directory.
+From then on that file is the membership: a restart reads it back and a
+reload leaves it alone. To start again from `pgbully.nodes`, stop the node,
+delete `pgbully.members`, and start it. See [cluster-api.md](cluster-api.md).
+
+`pgbully.set_debug()` is not a GUC either: it toggles verbose worker logging
+at runtime.
 
 ## Example: three-node cluster
 

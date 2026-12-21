@@ -7,7 +7,8 @@
  *
  *      ELECTION     -> SELECT pgbully.rpc_election($1)      ($1 = sender id)
  *      COORDINATOR  -> SELECT pgbully.rpc_coordinator($1,$2)(id, term)
- *      HEARTBEAT    -> SELECT pgbully.rpc_heartbeat($1,$2)  (id, term)
+ *      HEARTBEAT    -> SELECT pgbully.rpc_heartbeat(...)    (id, term, versions)
+ *      MEMBERSHIP   -> SELECT pgbully.rpc_membership_apply(...) / rpc_membership()
  *      PING         -> SELECT pgbully.rpc_ping()
  *
  * Connections are cached per node id for the lifetime of the worker and
@@ -319,15 +320,18 @@ pgbully_send_coordinator(const PgbPeer *peer, int32 leader_id, int64 term)
 PgbRpcResult
 pgbully_send_heartbeat(const PgbPeer *peer, int32 leader_id, int64 term,
                        int64 kv_version, int64 log_index,
+                       int64 member_term, int64 member_version,
                        int64 *peer_term_out)
 {
     char        a[16];
     char        b[24];
     char        c[24];
     char        d[24];
+    char        e[24];
+    char        f[24];
     char        buf[24];
     char        sqlstate[6];
-    const char *params[4];
+    const char *params[6];
     PgbConn    *slot = cache_slot(peer->node_id);
     PgbRpcResult rc = PGB_RPC_UNREACHABLE;
     bool        legacy;
@@ -336,14 +340,20 @@ pgbully_send_heartbeat(const PgbPeer *peer, int32 leader_id, int64 term,
     snprintf(b, sizeof(b), INT64_FORMAT, term);
     snprintf(c, sizeof(c), INT64_FORMAT, kv_version);
     snprintf(d, sizeof(d), INT64_FORMAT, log_index);
+    snprintf(e, sizeof(e), INT64_FORMAT, member_term);
+    snprintf(f, sizeof(f), INT64_FORMAT, member_version);
     params[0] = a;
     params[1] = b;
     params[2] = c;
     params[3] = d;
+    params[4] = e;
+    params[5] = f;
 
     /*
-     * A peer whose catalog has no log_index argument answers the
-     * four-argument call with undefined_function.  Fall back to the
+     * The log index and the membership term and version are passed by name,
+     * so they do not depend on where they sit in rpc_heartbeat()'s argument
+     * list.  A peer whose catalog lacks them answers with
+     * undefined_function.  Fall back to the
      * three-argument form for it rather than counting it unreachable, which
      * would start an election in the middle of a rolling upgrade.
      */
@@ -351,8 +361,10 @@ pgbully_send_heartbeat(const PgbPeer *peer, int32 leader_id, int64 term,
     if (!legacy)
     {
         rc = call_scalar_state(peer,
-                               "SELECT pgbully.rpc_heartbeat($1, $2, $3, $4)",
-                               4, params, buf, sizeof(buf), sqlstate);
+                               "SELECT pgbully.rpc_heartbeat($1, $2, $3,"
+                               " log_index => $4, member_term => $5,"
+                               " member_version => $6)",
+                               6, params, buf, sizeof(buf), sqlstate);
         legacy = (rc != PGB_RPC_OK && strcmp(sqlstate, "42883") == 0);
     }
     if (legacy)
@@ -782,4 +794,134 @@ pgbully_send_kv_discard(const PgbPeer *peer, const char *key, int64 version)
 
     return call_scalar(peer, "SELECT pgbully.rpc_kv_discard($1, $2)",
                        2, params, NULL, 0);
+}
+
+/* -------------------------------------------------------------------------
+ * Membership propagation
+ *
+ * Like the key/value calls, these run in an ordinary backend: the leader's
+ * add_node()/remove_node() pushes, and a follower's heartbeat handler pulls.
+ * ------------------------------------------------------------------------- */
+
+/* Append s to buf as a double-quoted array element. */
+static void
+append_array_elem(StringInfo buf, const char *s)
+{
+    appendStringInfoChar(buf, '"');
+    for (; *s != '\0'; s++)
+    {
+        if (*s == '"' || *s == '\\')
+            appendStringInfoChar(buf, '\\');
+        appendStringInfoChar(buf, *s);
+    }
+    appendStringInfoChar(buf, '"');
+}
+
+PgbRpcResult
+pgbully_send_membership(const PgbPeer *peer, int64 sender_term,
+                        int64 member_term, int64 member_version,
+                        const PgbPeer *list, int n, bool *accepted)
+{
+    StringInfoData ids;
+    StringInfoData conns;
+    char        st[24];
+    char        mt[24];
+    char        mv[24];
+    char        buf[8];
+    const char *params[5];
+    PgbRpcResult rc;
+    int         i;
+
+    *accepted = false;
+
+    initStringInfo(&ids);
+    initStringInfo(&conns);
+    appendStringInfoChar(&ids, '{');
+    appendStringInfoChar(&conns, '{');
+    for (i = 0; i < n; i++)
+    {
+        if (i > 0)
+        {
+            appendStringInfoChar(&ids, ',');
+            appendStringInfoChar(&conns, ',');
+        }
+        appendStringInfo(&ids, "%d", list[i].node_id);
+        append_array_elem(&conns, list[i].conninfo);
+    }
+    appendStringInfoChar(&ids, '}');
+    appendStringInfoChar(&conns, '}');
+
+    snprintf(st, sizeof(st), INT64_FORMAT, sender_term);
+    snprintf(mt, sizeof(mt), INT64_FORMAT, member_term);
+    snprintf(mv, sizeof(mv), INT64_FORMAT, member_version);
+    params[0] = st;
+    params[1] = mt;
+    params[2] = mv;
+    params[3] = ids.data;
+    params[4] = conns.data;
+
+    rc = call_scalar(peer,
+                     "SELECT pgbully.rpc_membership_apply($1, $2, $3,"
+                     " $4::integer[], $5::text[])",
+                     5, params, buf, sizeof(buf));
+    if (rc == PGB_RPC_OK)
+        *accepted = (buf[0] == 't');
+
+    pfree(ids.data);
+    pfree(conns.data);
+    return rc;
+}
+
+PgbRpcResult
+pgbully_fetch_membership(const PgbPeer *peer, int64 *member_term,
+                         int64 *member_version, PgbPeer *out, int *n_out)
+{
+    PGconn     *conn;
+    PGresult   *res;
+    int         n;
+    int         i;
+
+    *n_out = 0;
+
+    conn = get_conn(peer);
+    if (conn == NULL)
+        return PGB_RPC_UNREACHABLE;
+
+    res = PQexec(conn,
+                 "SELECT member_term, member_version, node_id, conninfo"
+                 " FROM pgbully.rpc_membership()");
+    if (PQresultStatus(res) != PGRES_TUPLES_OK)
+    {
+        PgbConn    *slot;
+
+        PQclear(res);
+        slot = cache_slot(peer->node_id);
+        if (slot && slot->conn)
+        {
+            PQfinish(slot->conn);
+            slot->conn = NULL;
+        }
+        return PGB_RPC_UNREACHABLE;
+    }
+
+    n = PQntuples(res);
+    if (n == 0 || n > PGBULLY_MAX_NODES)
+    {
+        PQclear(res);
+        return PGB_RPC_DECLINED;
+    }
+
+    *member_term = strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+    *member_version = strtoll(PQgetvalue(res, 0, 1), NULL, 10);
+    for (i = 0; i < n; i++)
+    {
+        memset(&out[i], 0, sizeof(PgbPeer));
+        out[i].node_id = (int32) strtol(PQgetvalue(res, i, 2), NULL, 10);
+        strlcpy(out[i].conninfo, PQgetvalue(res, i, 3), PGBULLY_CONNINFO_LEN);
+        out[i].in_use = true;
+    }
+    *n_out = n;
+
+    PQclear(res);
+    return PGB_RPC_OK;
 }

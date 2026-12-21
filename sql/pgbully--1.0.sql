@@ -26,7 +26,9 @@ CREATE FUNCTION pgbully.rpc_coordinator(leader_id integer, term bigint)
 
 CREATE FUNCTION pgbully.rpc_heartbeat(leader_id integer, term bigint,
                                       kv_version bigint DEFAULT 0,
-                                      log_index bigint DEFAULT 0)
+                                      log_index bigint DEFAULT 0,
+                                      member_term bigint DEFAULT 0,
+                                      member_version bigint DEFAULT 0)
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_rpc_heartbeat'
     LANGUAGE C;
@@ -73,6 +75,31 @@ CREATE FUNCTION pgbully.rpc_log_since(from_index bigint,
     RETURNS SETOF record
     AS 'MODULE_PATHNAME', 'pgbully_rpc_log_since'
     LANGUAGE C STRICT;
+
+-- ---------------------------------------------------------------------------
+-- Membership propagation (called by peer nodes over libpq).
+--
+-- The leader pushes each new membership list with rpc_membership_apply(); a
+-- follower whose list is older than the one the leader advertises on its
+-- heartbeat pulls it with rpc_membership().
+-- ---------------------------------------------------------------------------
+CREATE FUNCTION pgbully.rpc_membership_apply(sender_term bigint,
+                                             member_term bigint,
+                                             member_version bigint,
+                                             node_ids integer[],
+                                             conninfos text[])
+    RETURNS boolean
+    AS 'MODULE_PATHNAME', 'pgbully_rpc_membership_apply'
+    LANGUAGE C STRICT;
+
+CREATE FUNCTION pgbully.rpc_membership(
+    OUT member_term    bigint,
+    OUT member_version bigint,
+    OUT node_id        integer,
+    OUT conninfo       text)
+    RETURNS SETOF record
+    AS 'MODULE_PATHNAME', 'pgbully_rpc_membership'
+    LANGUAGE C;
 
 -- ---------------------------------------------------------------------------
 -- Public monitoring / control surface.
@@ -176,16 +203,16 @@ CREATE FUNCTION pgbully.init()
  * Add a node to the cluster.  The address and port are turned into a libpq
  * conninfo, reusing the dbname/user already in effect for the cluster.
  *
- * The change is applied to shared memory at once but is not persistent:
- * pgbully.nodes remains the source of truth and a configuration reload
- * restores it.  Update the GUC as well to make the change permanent.
+ * Leader only.  The new membership is saved in the data directory, pushed
+ * to every member, and true is returned once a majority holds it.
+ * pgbully.nodes only seeds the list a node starts with.
  */
 CREATE FUNCTION pgbully.add_node(node_id integer, address text, port integer)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_add_node'
     LANGUAGE C STRICT;
 
--- Remove a node from the cluster (runtime only; see pgbully.add_node).
+-- Remove a node from the cluster (leader only; see pgbully.add_node).
 CREATE FUNCTION pgbully.remove_node(node_id integer)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_remove_node'
@@ -810,6 +837,11 @@ GRANT SELECT ON pgbully.nodes TO PUBLIC;
 -- superusers and with whatever role an administrator grants them to.
 -- ===========================================================================
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgbully FROM PUBLIC;
+
+-- Membership propagation handlers: never granted.
+REVOKE ALL ON FUNCTION pgbully.rpc_membership_apply(bigint, bigint, bigint,
+                                                    integer[], text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION pgbully.rpc_membership() FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pgbully.node_id() TO PUBLIC;
 GRANT EXECUTE ON FUNCTION pgbully.leader() TO PUBLIC;

@@ -126,12 +126,20 @@ Re-enable with `on` + reload.
 Because the membership list is static config, keep it under configuration
 management so all nodes stay in sync.
 
-`pgbully.add_node(id, address, port)` and `pgbully.remove_node(id)` make the
-same change take effect immediately, without a reload — useful when a control
-plane needs the cluster to react before configuration management catches up.
-They write to shared memory only: `pgbully.nodes` is still the source of
-truth, and the next reload restores it. Treat them as a way to apply a change
-early, not as a way to skip step 1.
+That works until the membership is first changed at runtime. The alternative
+is `pgbully.add_node(id, address, port)` and `pgbully.remove_node(id)`, run on
+the leader. The leader pushes the new list to every member and returns `true`
+once a majority holds it; each node saves it in `pgbully.members` in its data
+directory, and a member that was down picks it up from the leader's
+heartbeats when it returns. From then on `pgbully.nodes` is ignored on every
+node that holds a saved list — it only seeds the list a node starts with — so
+keep it roughly current for new nodes, but make changes through the
+functions.
+
+Remove a node while it is reachable, so it is told it is out and goes idle.
+A node removed while it was down is ignored by the members when it returns,
+but still believes in its old list; disable it (`pgbully.enabled = off`) or
+delete its `pgbully.members` before starting it again.
 
 ## Failover behavior
 
