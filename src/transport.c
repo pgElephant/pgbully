@@ -293,7 +293,11 @@ call_with_sender(const PgbPeer *peer, const char *sql, const char *legacy_sql,
                  int nparams, const char **params,
                  char *result_buf, size_t result_buflen)
 {
-    char        sender[16];
+    /*
+     * Static, not on the stack: its address is stored in the caller's params
+     * array, which outlives this call.  A backend is single-threaded.
+     */
+    static char sender[16];
     char        sqlstate[6];
     PgbConn    *slot = cache_slot(peer->node_id);
     PgbRpcResult rc = PGB_RPC_UNREACHABLE;
