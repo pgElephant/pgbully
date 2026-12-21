@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- The `endpoint_hashkv`, `snapshot_status` and `watch_status` views, which
+  complete the etcd-style set (#6).
 - `pgbully.get_command_status()` lists recent key/value writes and membership
   changes with their outcome, and `pgbully.get_apply_queue_stats()` reports on
   the rows applied from the leader (#9).

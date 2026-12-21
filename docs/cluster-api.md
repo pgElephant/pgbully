@@ -209,6 +209,9 @@ applies each row in the call that delivers it, so there is no queue to fill:
 | `pgbully.alarm_list` | alarm listing (always `NONE`) |
 | `pgbully.auth_status` | authentication status |
 | `pgbully.kv_status` | key/value summary |
+| `pgbully.endpoint_hashkv` | `etcdctl endpoint hashkv`: an MD5 checksum of this node's live keys and values, so two nodes in sync report the same `hash` |
+| `pgbully.snapshot_status` | `etcdctl snapshot status`, describing the store as it stands: pgBully keeps no snapshot files |
+| `pgbully.watch_status` | watch status; always empty, since pgBully has no watches |
 
 `pgbully.member_list` is the useful one day to day:
 

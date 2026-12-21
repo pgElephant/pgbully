@@ -278,6 +278,29 @@ is($n2->safe_psql('postgres', 'SELECT count(*) FROM pg_prepared_xacts'),
     '0', 'and nothing is left prepared');
 is(rows_of($n1), rows_of($n2), 'both nodes hold the same rows');
 
+# ---------------------------------------------------------------------------
+# 8. endpoint_hashkv tells whether two nodes hold the same store
+# ---------------------------------------------------------------------------
+my $hash_sql = 'SELECT hash FROM pgbully.endpoint_hashkv';
+my $h = $n2->safe_psql('postgres', $hash_sql);
+like($h, qr/^[0-9a-f]{32}$/, 'endpoint_hashkv reports an MD5 hash');
+is($n1->safe_psql('postgres', $hash_sql), $h, 'and the same one on both nodes');
+push_block($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('diverge', '1')");
+isnt($n1->safe_psql('postgres', $hash_sql), $n2->safe_psql('postgres', $hash_sql),
+    'a follower that missed a write reports a different hash');
+push_resume($n1);
+$n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
+is($n1->safe_psql('postgres', $hash_sql), $n2->safe_psql('postgres', $hash_sql),
+    'and the same again once it has caught up');
+is($n1->safe_psql('postgres',
+        'SELECT total_key FROM pgbully.snapshot_status'),
+    $n1->safe_psql('postgres',
+        'SELECT count(*) FROM pgbully.kv WHERE NOT deleted'),
+    'snapshot_status counts the live keys');
+is($n1->safe_psql('postgres', 'SELECT count(*) FROM pgbully.watch_status'),
+    '0', 'watch_status is empty');
+
 $_->stop('immediate') for @nodes;
 
 done_testing();

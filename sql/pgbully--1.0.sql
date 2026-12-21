@@ -580,6 +580,45 @@ SELECT
     s.last_applied_index::text AS "mod_revision"
 FROM pgbully.kv_get_stats() s;
 
+-- 'etcdctl endpoint hashkv': a checksum of this node's live key/value rows.
+-- Two nodes holding the same keys and values report the same hash, whatever
+-- order the rows arrived in, so comparing it across nodes shows whether a
+-- follower has caught up.
+CREATE VIEW pgbully.endpoint_hashkv AS
+SELECT
+    (SELECT n.address || ':' || n.port::text
+       FROM pgbully.get_nodes() n
+      WHERE n.node_id = pgbully.node_id()) AS "endpoint",
+    md5(coalesce(
+        (SELECT string_agg(md5(k.key) || ':' || coalesce(md5(k.value), 'null'),
+                           ',' ORDER BY k.key)
+           FROM pgbully.kv k
+          WHERE NOT k.deleted),
+        '')) AS "hash",
+    s.last_applied_index::text AS "hash_revision"
+FROM pgbully.kv_get_stats() s;
+
+-- 'etcdctl snapshot status'.  pgBully keeps no snapshot files: the table is
+-- the snapshot, so this describes the store as it stands on this node.
+CREATE VIEW pgbully.snapshot_status AS
+SELECT
+    h.hash AS "hash",
+    h.hash_revision AS "revision",
+    s.active_entries::text AS "total_key",
+    pg_catalog.pg_total_relation_size('pgbully.kv'::regclass)::text AS "total_size",
+    pgbully.get_version() AS "version"
+FROM pgbully.endpoint_hashkv h, pgbully.kv_get_stats() s;
+
+-- 'etcdctl watch' status.  pgBully has no watches, so the view is always
+-- empty; it exists so that clients querying it get no rows, not an error.
+CREATE VIEW pgbully.watch_status AS
+SELECT
+    NULL::text AS "watcher_id",
+    NULL::text AS "is_active",
+    NULL::text AS "watch_count",
+    NULL::text AS "watch_pending"
+WHERE false;
+
 -- ---------------------------------------------------------------------------
 -- Table and view privileges.  Function privileges are set in one place, at
 -- the end of this script.
@@ -589,6 +628,9 @@ GRANT SELECT ON pgbully.kv TO PUBLIC;
 GRANT SELECT ON pgbully.kv_state TO PUBLIC;
 GRANT SELECT ON pgbully.kv_store_status TO PUBLIC;
 GRANT SELECT ON pgbully.kv_status TO PUBLIC;
+GRANT SELECT ON pgbully.endpoint_hashkv TO PUBLIC;
+GRANT SELECT ON pgbully.snapshot_status TO PUBLIC;
+GRANT SELECT ON pgbully.watch_status TO PUBLIC;
 
 
 

@@ -148,7 +148,8 @@ foreach my $view (
        pgbully.endpoint_health pgbully.cluster_health pgbully.cluster_info
        pgbully.kv_status pgbully.kv_store_status pgbully.member_details
        pgbully.auth_status pgbully.alarm_list pgbully.cluster_state
-       pgbully.worker_status pgbully.cluster_overview pgbully.nodes))
+       pgbully.worker_status pgbully.cluster_overview pgbully.nodes
+       pgbully.endpoint_hashkv pgbully.snapshot_status pgbully.watch_status))
 {
     my ($rc, $out, $err) = $n1->psql('postgres', "SELECT * FROM $view");
     is($rc, 0, "$view is selectable");
