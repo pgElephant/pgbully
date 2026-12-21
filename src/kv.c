@@ -586,12 +586,13 @@ queue_push(const char *key, const char *value, bool deleted,
 
 /*
  * Pull whatever this node is missing from the leader.  Called before a read
- * on a follower that has seen the leader advertise a higher version.  Caller
- * must be inside SPI.  Silently does nothing if the leader is unreachable --
+ * on a follower that has seen the leader advertise a higher version, and, with
+ * force set, by kv_sync(), which asks the leader whatever it last heard on a
+ * heartbeat.  Caller must be inside SPI.  Silently does nothing if the leader is unreachable --
  * a stale answer beats an error, and the next read tries again.
  */
 static void
-catch_up(void)
+catch_up(bool force)
 {
     PgbPeer     leader_peer;
     int64       from;
@@ -623,7 +624,7 @@ catch_up(void)
     }
     LWLockRelease(PgbCtl->lock);
 
-    if (!found || advertised <= from)
+    if (!found || (!force && advertised <= from))
         return;
 
     if (pgbully_fetch_kv_since(&leader_peer, from, &raw) != PGB_RPC_OK)
@@ -811,7 +812,7 @@ freshen(void)
      * the next read-write read, or the leader's next write, catches up.
      */
     if (behind && !XactReadOnly && may_write_store())
-        catch_up();
+        catch_up(false);
 }
 
 static void
@@ -1364,7 +1365,7 @@ pgbully_kv_sync(PG_FUNCTION_ARGS)
 
     SPI_connect();
     ensure_seeded();
-    catch_up();
+    catch_up(true);
     SPI_finish();
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);

@@ -224,6 +224,17 @@ $n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
 is(rows_of($n1), '', 'and the follower drops them once it syncs');
 
 # ---------------------------------------------------------------------------
+# 6b. kv_sync() pulls at once, without waiting for a heartbeat
+# ---------------------------------------------------------------------------
+push_block($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('synced', 'now')");
+push_resume($n1);
+$n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
+is($n1->safe_psql('postgres',
+        "SELECT value FROM pgbully.kv WHERE key = 'synced'"),
+    'now', 'kv_sync() pulls a missed write straight away');
+
+# ---------------------------------------------------------------------------
 # 7. Writes reach the peers only when the leader commits
 # ---------------------------------------------------------------------------
 sub pushed

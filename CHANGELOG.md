@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- `kv_sync()` pulls from the leader at once, as documented, instead of
+  waiting for a heartbeat to advertise the leader's newer version (#30).
 - The election term is kept in `pgbully.term` in the data directory, so a
   restarted leader no longer comes back behind its followers and has its
   pushes ignored until it wins again (#29).
