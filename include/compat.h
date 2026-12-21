@@ -50,4 +50,17 @@ pgb_ts_diff_ms(TimestampTz start, TimestampTz stop)
     return (int64) (stop - start) / 1000;
 }
 
+/*
+ * This backend's index among the regular backends, 0 .. MaxBackends - 1.
+ * PG17 replaced BackendId (1-based) with ProcNumber (0-based); regular
+ * backends come first in either numbering.
+ */
+#if PG_VERSION_NUM >= 170000
+#include "storage/procnumber.h"
+#define PGB_MY_BACKEND_INDEX()  ((int) MyProcNumber)
+#else
+#include "storage/backendid.h"
+#define PGB_MY_BACKEND_INDEX()  ((int) MyBackendId - 1)
+#endif
+
 #endif                          /* PGBULLY_COMPAT_H */

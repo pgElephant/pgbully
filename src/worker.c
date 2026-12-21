@@ -409,7 +409,7 @@ send_heartbeats(void)
      * Ride along with the heartbeat: a follower compares this to its own
      * applied version and pulls what it missed if it has fallen behind.
      */
-    kv_version = PgbCtl->kv_version;
+    kv_version = pgbully_kv_advertised();
     log_index = PgbCtl->log_index;
     npeers = PgbCtl->npeers;
     memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);

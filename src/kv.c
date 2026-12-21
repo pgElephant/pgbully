@@ -236,6 +236,8 @@ ensure_seeded(void)
  * Hand out the next version for a write on the leader.  Caller must be inside
  * SPI.
  */
+static void ensure_push_callbacks(void);
+
 static int64
 next_version(void)
 {
@@ -243,9 +245,12 @@ next_version(void)
 
     ensure_seeded();
 
+    ensure_push_callbacks();
+
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     v = ++PgbCtl->kv_version;
     PgbCtl->kv_synced = v;     /* the leader's own versions have no holes */
+    pgbully_inflight_note(v);  /* not advertised until the transaction ends */
     LWLockRelease(PgbCtl->lock);
 
     return v;
@@ -605,6 +610,11 @@ push_xact_callback(XactEvent event, void *arg)
         case XACT_EVENT_COMMIT:
         case XACT_EVENT_ABORT:
         case XACT_EVENT_PREPARE:
+            /* Its versions are settled now: committed and visible, or gone. */
+            LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+            pgbully_inflight_clear();
+            LWLockRelease(PgbCtl->lock);
+
             pending_pushes = NIL;
             discarded_pushes = NIL;
             if (event == XACT_EVENT_ABORT)
@@ -686,6 +696,17 @@ push_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
     }
 }
 
+static void
+ensure_push_callbacks(void)
+{
+    if (!push_callbacks_registered)
+    {
+        RegisterXactCallback(push_xact_callback, NULL);
+        RegisterSubXactCallback(push_subxact_callback, NULL);
+        push_callbacks_registered = true;
+    }
+}
+
 /*
  * Queue a row to be pushed to every peer when this transaction commits.
  * cmd is the command to report the outcome on, or 0.
@@ -697,12 +718,7 @@ queue_push(const char *key, const char *value, bool deleted,
     MemoryContext old;
     PendingPush *pp;
 
-    if (!push_callbacks_registered)
-    {
-        RegisterXactCallback(push_xact_callback, NULL);
-        RegisterSubXactCallback(push_subxact_callback, NULL);
-        push_callbacks_registered = true;
-    }
+    ensure_push_callbacks();
 
     old = MemoryContextSwitchTo(TopTransactionContext);
     pp = palloc0(sizeof(PendingPush));

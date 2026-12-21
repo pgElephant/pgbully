@@ -456,6 +456,31 @@ is(pushed('lostd'), '0', 'without ever making it visible');
 is(rows_of($n1), rows_of($n2), 'both nodes hold the same rows');
 $bg->quit;
 
+# ---------------------------------------------------------------------------
+# 10. A version held by an open transaction is not advertised
+# ---------------------------------------------------------------------------
+# The follower catches up while the leader's transaction is open, then the
+# commit push is lost.  If the leader had advertised the open version, the
+# follower would have marked itself complete past it and never fetch it.
+# Staging is blocked too, so no pending row on the follower can hide that.
+rpc_block($n1, 'rpc_kv_stage', $row_args);
+my $open = $n2->background_psql('postgres');
+$open->query_safe("SET pgbully.kv_write_timeout = '100ms'");
+$open->query_safe('BEGIN');
+$open->query_safe("SELECT pgbully.kv_put('open', 'late')");
+usleep(600_000);    # heartbeats run while the transaction is open
+$n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
+push_block($n1);
+$open->query_safe('COMMIT');
+push_resume($n1);
+rpc_resume($n1, 'rpc_kv_stage', $row_args);
+$open->quit;
+is($n1->safe_psql('postgres', "SELECT count(*) FROM pgbully.kv WHERE key = 'open'"),
+    '0', 'the commit push for the open write was lost');
+usleep(600_000);    # now the leader advertises the committed version
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('open')"),
+    'late', 'the follower still pulls it once the transaction has committed');
+
 $_->stop('immediate') for @nodes;
 
 done_testing();

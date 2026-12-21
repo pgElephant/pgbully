@@ -243,6 +243,15 @@ extern void pgbully_shmem_startup(void);
 extern bool pgbully_attach_shmem(void);     /* attach from a normal backend */
 extern void pgbully_set_term(int64 term);   /* caller holds PgbCtl->lock */
 
+/*
+ * Key/value versions issued to transactions that are still open, one slot
+ * per backend.  The leader advertises only versions below the lowest of
+ * them; see pgbully_kv_advertised().  Callers hold PgbCtl->lock.
+ */
+extern void pgbully_inflight_note(int64 version);
+extern void pgbully_inflight_clear(void);
+extern int64 pgbully_kv_advertised(void);
+
 /* ---- config.c ---- */
 extern void pgbully_define_gucs(void);
 extern int  pgbully_parse_nodes(const char *raw, PgbPeer *out, int max,

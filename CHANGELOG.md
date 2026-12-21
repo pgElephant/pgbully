@@ -28,6 +28,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- The leader no longer advertises a key/value version whose transaction is
+  still open, so a follower that catches up meanwhile cannot mark itself
+  complete past a row it could not yet see (#32).
 - `kv_sync()` pulls from the leader at once, as documented, instead of
   waiting for a heartbeat to advertise the leader's newer version (#30).
 - The election term is kept in `pgbully.term` in the data directory, so a

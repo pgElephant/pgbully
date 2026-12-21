@@ -13,7 +13,9 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "miscadmin.h"
 
+#include "compat.h"
 #include "pgbully.h"
 
 PgbShared *PgbCtl = NULL;
@@ -94,10 +96,73 @@ pgbully_set_term(int64 term)
     (void) durable_rename(PGBULLY_TERM_TMP, PGBULLY_TERM_FILE, LOG);
 }
 
+/*
+ * The control block is followed by one int64 per backend: the lowest
+ * key/value version that backend's open transaction has been issued, or 0.
+ */
 Size
 pgbully_shmem_size(void)
 {
-    return MAXALIGN(sizeof(PgbShared));
+    return add_size(MAXALIGN(sizeof(PgbShared)),
+                    mul_size(MaxBackends, sizeof(int64)));
+}
+
+static int64 *
+inflight_slots(void)
+{
+    return (int64 *) ((char *) PgbCtl + MAXALIGN(sizeof(PgbShared)));
+}
+
+static int64 *
+my_inflight_slot(void)
+{
+    int         i = PGB_MY_BACKEND_INDEX();
+
+    if (i < 0 || i >= MaxBackends)
+        return NULL;
+    return &inflight_slots()[i];
+}
+
+/* Record that this backend's transaction was issued version, if it is the first. */
+void
+pgbully_inflight_note(int64 version)
+{
+    int64      *slot = my_inflight_slot();
+
+    if (slot != NULL && *slot == 0)
+        *slot = version;
+}
+
+/* This backend's transaction has ended. */
+void
+pgbully_inflight_clear(void)
+{
+    int64      *slot = my_inflight_slot();
+
+    if (slot != NULL)
+        *slot = 0;
+}
+
+/*
+ * The version the leader may advertise: one below the lowest version an
+ * open transaction holds, or every version issued when none is open.  A
+ * follower that catches up treats everything up to the advertised version as
+ * settled, so a version whose transaction might still commit must not be
+ * included -- its row is not yet visible to fetch.
+ */
+int64
+pgbully_kv_advertised(void)
+{
+    int64      *slots = inflight_slots();
+    int64       lowest = 0;
+    int         i;
+
+    for (i = 0; i < MaxBackends; i++)
+    {
+        if (slots[i] > 0 && (lowest == 0 || slots[i] < lowest))
+            lowest = slots[i];
+    }
+    return lowest > 0 ? lowest - 1 : PgbCtl->kv_version;
 }
 
 /*
@@ -129,7 +194,7 @@ pgbully_shmem_startup(void)
 
     if (!found)
     {
-        memset(PgbCtl, 0, sizeof(PgbShared));
+        memset(PgbCtl, 0, pgbully_shmem_size());
         PgbCtl->magic = PGBULLY_SHMEM_MAGIC;
         PgbCtl->lock = &(GetNamedLWLockTranche(PGBULLY_LWLOCK_TRANCHE))->lock;
         PgbCtl->state = PGB_FOLLOWER;
