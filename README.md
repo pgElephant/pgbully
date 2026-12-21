@@ -226,6 +226,9 @@ More in [troubleshooting](docs/operations/troubleshooting.md).
 
 ## Documentation
 
+The documentation is published at
+<https://pgelephant.github.io/pgbully/>.
+
 | | |
 |---|---|
 | [Getting started](docs/getting-started/index.md) | Installation and a first cluster |

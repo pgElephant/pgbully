@@ -1,6 +1,6 @@
 site_name: pgBully
 site_description: Distributed leader election for PostgreSQL, using the Bully algorithm
-site_url: https://www.pgelephant.com/pgbully
+site_url: https://pgelephant.github.io/pgbully/
 repo_url: https://github.com/pgElephant/pgbully
 repo_name: pgElephant/pgbully
 edit_uri: edit/main/docs/
