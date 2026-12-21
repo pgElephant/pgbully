@@ -706,6 +706,7 @@ pgbully_kv_get(PG_FUNCTION_ARGS)
     Oid         types[1] = {TEXTOID};
     Datum       values[1];
     char       *result = NULL;
+    MemoryContext caller_cxt = CurrentMemoryContext;
     int         rc;
 
     require_shmem();
@@ -728,8 +729,17 @@ pgbully_kv_get(PG_FUNCTION_ARGS)
         Datum       d = SPI_getbinval(SPI_tuptable->vals[0],
                                       SPI_tuptable->tupdesc, 1, &isnull);
 
+        /*
+         * SPI_finish() frees everything allocated while connected, so the
+         * value has to be copied into the caller's context to survive it.
+         */
         if (!isnull)
+        {
+            MemoryContext spi_cxt = MemoryContextSwitchTo(caller_cxt);
+
             result = text_to_cstring(DatumGetTextPP(d));
+            MemoryContextSwitchTo(spi_cxt);
+        }
     }
 
     SPI_finish();
@@ -780,15 +790,20 @@ pgbully_kv_list_keys(PG_FUNCTION_ARGS)
 
     require_shmem();
 
+    /*
+     * The result outlives SPI_finish(), so allocate it before connecting.
+     * Growing the buffer later keeps it in this context, since repalloc()
+     * never moves a chunk to another one.
+     */
+    initStringInfo(&buf);
+    appendStringInfoChar(&buf, '[');
+
     SPI_connect();
     ensure_seeded();
     freshen();
 
     rc = SPI_execute("SELECT key FROM pgbully.kv"
                      " WHERE NOT deleted ORDER BY key", true, 0);
-
-    initStringInfo(&buf);
-    appendStringInfoChar(&buf, '[');
 
     if (rc == SPI_OK_SELECT)
     {
