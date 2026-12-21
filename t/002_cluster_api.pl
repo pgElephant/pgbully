@@ -203,6 +203,36 @@ SQL
     '', 'leader, term, state and version functions are VOLATILE');
 
 # ---------------------------------------------------------------------------
+# 5d. Exactly the read-only functions are granted to PUBLIC
+# ---------------------------------------------------------------------------
+my $public_fns = join(',', sort qw(
+    node_id leader is_leader term state status peers
+    get_cluster_status get_nodes get_nodes_from_raft get_nodes_json
+    get_worker_state get_version get_leader get_term get_queue_status
+    kv_get kv_exists kv_list_keys kv_get_stats));
+
+is($n1->safe_psql('postgres', <<'SQL'),
+SELECT string_agg(p.proname, ',' ORDER BY p.proname)
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'pgbully'
+  AND EXISTS (SELECT 1
+              FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+              WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE')
+SQL
+    $public_fns, 'PUBLIC may execute the read-only functions and nothing else');
+
+# An ordinary role can read, but not write or change membership.
+$n2->safe_psql('postgres', 'CREATE ROLE reader LOGIN');
+$n2->safe_psql('postgres', 'GRANT USAGE ON SCHEMA pgbully TO reader');
+is($n2->safe_psql('postgres', 'SET ROLE reader; SELECT pgbully.is_leader()'),
+    't', 'an ordinary role can ask who leads');
+is(sqlstate_of($n2, "SET LOCAL ROLE reader; PERFORM pgbully.kv_put('x', 'y')"),
+    '42501', 'but cannot write to the store');
+is(sqlstate_of($n2, 'SET LOCAL ROLE reader; PERFORM pgbully.remove_node(1)'),
+    '42501', 'or change the membership');
+
+# ---------------------------------------------------------------------------
 # 6. The key/value store
 # ---------------------------------------------------------------------------
 

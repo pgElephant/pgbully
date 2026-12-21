@@ -46,6 +46,7 @@
 #include "postgres.h"
 
 #include "access/xact.h"
+#include "catalog/namespace.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -53,8 +54,10 @@
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "storage/lwlock.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/json.h"
+#include "utils/lsyscache.h"
 
 #include "compat.h"
 #include "pgbully.h"
@@ -467,6 +470,26 @@ pgbully_kv_offer_to_leader(int32 leader_id, int64 leader_version)
     SPI_finish();
 }
 
+/*
+ * True if the current role may write pgbully.kv.
+ *
+ * The reads are granted to PUBLIC, but catching up writes the rows it pulls
+ * into the table, which an ordinary role may not do.  Such a caller gets the
+ * local copy, stale by however far this node has fallen behind, rather than
+ * a permission error; the next privileged read, or the leader's next write,
+ * brings the node up to date.
+ */
+static bool
+may_write_store(void)
+{
+    Oid         kv = get_relname_relid("kv", get_namespace_oid("pgbully", true));
+
+    if (!OidIsValid(kv))
+        return false;
+    return pg_class_aclcheck(kv, GetUserId(),
+                             ACL_INSERT | ACL_UPDATE | ACL_DELETE) == ACLCHECK_OK;
+}
+
 /* Run catch_up() before a read, when this node is a follower that is behind. */
 static void
 freshen(void)
@@ -478,7 +501,7 @@ freshen(void)
               PgbCtl->leader_kv_version > PgbCtl->kv_version);
     LWLockRelease(PgbCtl->lock);
 
-    if (behind)
+    if (behind && may_write_store())
         catch_up();
 }
 

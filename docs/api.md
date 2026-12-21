@@ -163,16 +163,13 @@ missing with `rpc_kv_apply`. See
 
 ## Permissions
 
-On install, the following are revoked from `PUBLIC` (superuser-only):
-
-- `rpc_ping`, `rpc_election`, `rpc_coordinator`, `rpc_heartbeat`,
-  `rpc_kv_apply`, `rpc_kv_since`
-- `force_election`
-- `kv_put`, `kv_delete`, `kv_compact`, `kv_reset`
-
-The read-only monitoring functions (`node_id`, `leader`, `is_leader`, `state`,
-`term`, `status`, `peers`) and the `cluster` view remain available to all
-roles. Grant the RPC functions to the dedicated role your peers connect as if
+`EXECUTE` is revoked from `PUBLIC` on every function, then granted back on the
+read-only ones only: `node_id`, `leader`, `is_leader`, `state`, `term`,
+`status`, `peers`, and the read-only functions of the
+[cluster-manager API](cluster-api.md#permissions). Everything else is
+superuser-only until granted: the `rpc_*` handlers, `force_election`, and the
+writers. The views remain selectable by all roles, given `USAGE` on the
+`pgbully` schema. Grant the RPC functions to the dedicated role your peers connect as if
 that role is not a superuser:
 
 ```sql

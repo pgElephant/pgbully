@@ -111,19 +111,6 @@ CREATE VIEW pgbully.cluster AS
     FROM pgbully.peers()
     ORDER BY node_id;
 
--- ---------------------------------------------------------------------------
--- Lock down the RPC handlers: only superusers (and peers connecting as the
--- replication/cluster role) should invoke them directly.  Monitoring
--- functions remain available to all.
--- ---------------------------------------------------------------------------
-REVOKE ALL ON FUNCTION pgbully.rpc_ping() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.rpc_election(integer) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.rpc_coordinator(integer, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.rpc_heartbeat(integer, bigint, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.rpc_kv_apply(text, text, boolean, bigint, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.rpc_kv_since(bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.force_election() FROM PUBLIC;
-
 -- ===========================================================================
 -- Cluster-manager API
 --
@@ -533,51 +520,16 @@ SELECT
 FROM pgbully.kv_get_stats() s;
 
 -- ---------------------------------------------------------------------------
--- Privileges: reads for everyone, writes for superusers, replication handlers
--- for the peers only.
+-- Table and view privileges.  Function privileges are set in one place, at
+-- the end of this script.
 -- ---------------------------------------------------------------------------
-REVOKE ALL ON FUNCTION pgbully.kv_put(text, text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.kv_delete(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.kv_compact() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.kv_reset() FROM PUBLIC;
 
 GRANT SELECT ON pgbully.kv TO PUBLIC;
 GRANT SELECT ON pgbully.kv_store_status TO PUBLIC;
 GRANT SELECT ON pgbully.kv_status TO PUBLIC;
 
--- ===========================================================================
--- Privileges
---
--- PostgreSQL grants EXECUTE to PUBLIC by default, which would leave cluster
--- membership rewritable by any logged-in role.  Revoke everything, then hand
--- back only the read-only introspection functions.
--- ===========================================================================
 
-REVOKE ALL ON FUNCTION pgbully.init() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.add_node(integer, text, integer) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.remove_node(integer) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.set_debug(boolean) FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.test() FROM PUBLIC;
 
-REVOKE ALL ON FUNCTION pgbully.get_cluster_status() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.get_nodes() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.get_nodes_from_raft() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.get_nodes_json() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.get_worker_state() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.get_version() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.get_leader() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.get_term() FROM PUBLIC;
-REVOKE ALL ON FUNCTION pgbully.get_queue_status() FROM PUBLIC;
-
-GRANT EXECUTE ON FUNCTION pgbully.get_cluster_status() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgbully.get_nodes() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgbully.get_nodes_from_raft() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgbully.get_nodes_json() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgbully.get_worker_state() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgbully.get_version() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgbully.get_leader() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgbully.get_term() TO PUBLIC;
-GRANT EXECUTE ON FUNCTION pgbully.get_queue_status() TO PUBLIC;
 
 GRANT SELECT ON pgbully.member_list TO PUBLIC;
 GRANT SELECT ON pgbully.member_list_legacy TO PUBLIC;
@@ -594,3 +546,36 @@ GRANT SELECT ON pgbully.worker_status TO PUBLIC;
 GRANT SELECT ON pgbully.cluster_overview TO PUBLIC;
 GRANT SELECT ON pgbully.nodes TO PUBLIC;
 
+-- ===========================================================================
+-- Function privileges
+--
+-- Keep this block at the end of the script, and add every new function to
+-- it.  PostgreSQL grants EXECUTE to PUBLIC on every new function, so revoke
+-- all of them, then grant back exactly the read-only ones.  Writes,
+-- membership changes, node control and the rpc_* handlers stay with
+-- superusers and with whatever role an administrator grants them to.
+-- ===========================================================================
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgbully FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION pgbully.node_id() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.leader() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.is_leader() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.term() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.state() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.status() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.peers() TO PUBLIC;
+
+GRANT EXECUTE ON FUNCTION pgbully.get_cluster_status() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_nodes() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_nodes_from_raft() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_nodes_json() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_worker_state() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_version() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_leader() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_term() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.get_queue_status() TO PUBLIC;
+
+GRANT EXECUTE ON FUNCTION pgbully.kv_get(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.kv_exists(text) TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.kv_list_keys() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbully.kv_get_stats() TO PUBLIC;

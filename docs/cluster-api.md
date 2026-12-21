@@ -347,12 +347,22 @@ that needs a real log needs a consensus backend.
 
 ## Permissions
 
-Read-only introspection is granted to `PUBLIC`. Everything else is revoked and
-left to superusers: the functions that change cluster state (`pgbully.init`,
+`EXECUTE` is revoked from `PUBLIC` on every function, then granted back on
+the read-only ones: `pgbully.get_cluster_status`, `get_nodes`,
+`get_nodes_from_raft`, `get_nodes_json`, `get_worker_state`, `get_version`,
+`get_leader`, `get_term`, `get_queue_status`, `is_leader`, `kv_get`,
+`kv_exists`, `kv_list_keys` and `kv_get_stats`. Everything else is left to
+superusers: the functions that change cluster state (`pgbully.init`,
 `pgbully.add_node`, `pgbully.remove_node`), the two that change how the node
-behaves or reports (`pgbully.set_debug`, `pgbully.test`), and the log and
-key/value writers. Grant explicitly if your control plane connects as a
-non-superuser:
+behaves or reports (`pgbully.set_debug`, `pgbully.test`), and the key/value
+writers, including `kv_sync`.
+
+A key/value read on a follower that has fallen behind normally pulls the
+missing rows from the leader first. That writes to `pgbully.kv`, so for a
+role without write access to the table the read answers from the local copy
+instead, which may be stale.
+
+Grant explicitly if your control plane connects as a non-superuser:
 
 ```sql
 GRANT EXECUTE ON FUNCTION pgbully.add_node(integer, text, integer) TO ctrl;

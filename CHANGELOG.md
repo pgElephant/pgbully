@@ -18,6 +18,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   already changed (#12).
 
 ### Changed
+- `EXECUTE` is revoked from `PUBLIC` on every function and granted back on
+  the read-only ones only. `is_leader()`, `kv_get()`, `kv_exists()`,
+  `kv_list_keys()` and `kv_get_stats()` were reachable through the default
+  grant rather than a deliberate one (#13).
 - `pgbully.kv_get_stats()` is declared `RETURNS TABLE`, returning its one row
   as a set (#10).
 
