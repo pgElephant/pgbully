@@ -2,7 +2,7 @@
 
 # pgBully
 
-**Distributed leader election for PostgreSQL, using the Bully algorithm.**
+**Leader election, a replicated key/value store and a replicated log, inside PostgreSQL.**
 
 [![CI](https://github.com/pgElephant/pgbully/actions/workflows/ci.yml/badge.svg)](https://github.com/pgElephant/pgbully/actions/workflows/ci.yml)
 [![PostgreSQL 15–18](https://img.shields.io/badge/PostgreSQL-15%20%7C%2016%20%7C%2017%20%7C%2018-336791)](https://www.postgresql.org/)
@@ -10,234 +10,236 @@
 
 </div>
 
-`pgBully` turns a set of independent PostgreSQL servers into a cluster that
-**always agrees on exactly one leader**. Each server runs a background worker
-that talks to its peers and continuously runs the classic *Bully* leader
-election algorithm: the reachable node with the highest id wins, and when it
-fails the next-highest takes over automatically — no external coordinator,
-no etcd, no ZooKeeper.
+## Overview
 
-```
-        ┌──────────┐        ┌──────────┐        ┌──────────┐
-        │  node 1  │◀──────▶│  node 2  │◀──────▶│  node 3  │
-        │ follower │        │ follower │        │  LEADER  │   ← highest id wins
-        └──────────┘        └──────────┘        └──────────┘
-              ▲___________________│___________________▲
-                    heartbeats + elections over libpq
-```
+pgBully is a PostgreSQL extension that turns a set of independent servers
+into a cluster with one elected leader. A background worker on every node
+exchanges heartbeats with its peers over libpq and runs the Bully election
+algorithm: the reachable node with the highest id becomes leader, and when it
+fails the next highest takes over. No external coordinator is needed.
 
----
+| Feature | Description |
+|---|---|
+| Leader election | Bully algorithm with a persisted, monotonic term |
+| Key/value store | Leader-ordered writes, replicated to every node, with majority acknowledgement |
+| Replicated log | Append-only entries, committed once a majority stores them |
+| Membership | Add and remove nodes at runtime; join a running cluster by name |
+| Monitoring | Status functions and views for the cluster, store, log and command queue |
+| Footprint | Runs as a background worker; depends only on libpq |
 
-## Why pgBully?
+## Supported platforms
 
-- **Self-contained.** The whole protocol runs *inside* PostgreSQL as a
-  background worker. The only dependency is libpq, which every PostgreSQL
-  install already ships.
-- **Deterministic.** The highest-id reachable node always converges to
-  leadership — no quorum arithmetic, no surprise winners. A network partition
-  can still leave one leader per side; a monotonic term resolves it the moment
-  the partition heals. See
-  [the limits](docs/algorithm.md#guarantees-and-limits).
-- **Observable.** Leadership, term, peer reachability and counters are all
-  exposed through plain SQL functions and a view.
-- **Portable.** A single codebase builds cleanly on PostgreSQL **15, 16, 17
-  and 18**.
-- **Tested.** Ships with TAP suites and a dependency-free shell integration
-  test that stand up real multi-node clusters and exercise election, failover
-  and reclaim.
+| | |
+|---|---|
+| PostgreSQL | 15, 16, 17, 18 |
+| Operating systems | Linux (Ubuntu 22.04/24.04, EL 8/9), macOS |
+| Architectures | amd64, arm64 |
 
-## What it is *not*
+## Installation
 
-pgBully elects a leader; it does **not** move data, fence writes, or perform
-failover of replication on its own. It is a building block: your application,
-connection router, or replication tooling consumes `pgbully.is_leader()` /
-`pgbully.leader()` and decides what to do. See
-[docs/operations.md](docs/operations.md) for integration patterns and the
-consistency caveats of a timeout-based algorithm.
-
----
-
-## Quick start
-
-> Every node in the cluster must install the extension and be told about all
-> the other nodes. See the [topology note](#topology-every-node-runs-it).
-
-**1. Build and install** (on each node):
+<details open>
+<summary><b>From source</b></summary>
 
 ```bash
+git clone https://github.com/pgElephant/pgbully.git
+cd pgbully
 make PG_CONFIG=/path/to/pg_config
 sudo make install PG_CONFIG=/path/to/pg_config
 ```
 
-**2. Configure** `postgresql.conf` on each node — identical `pgbully.nodes`,
-unique `pgbully.node_id`:
+Requires the PostgreSQL server development headers and a C compiler.
+</details>
 
-```ini
-# --- node 3's postgresql.conf ---
-shared_preload_libraries = 'pgbully'
-pgbully.node_id = 3
-pgbully.nodes = '1: host=10.0.0.1 port=5432 dbname=postgres,
-                 2: host=10.0.0.2 port=5432 dbname=postgres,
-                 3: host=10.0.0.3 port=5432 dbname=postgres'
-pgbully.heartbeat_interval = '1s'
-pgbully.election_timeout   = '5s'
-```
+<details>
+<summary><b>Packages</b></summary>
 
-**3. Restart** PostgreSQL (required — `shared_preload_libraries`), then create
-the extension once per node:
+CI builds packages for every supported PostgreSQL version:
 
-```sql
-CREATE EXTENSION pgbully;
-```
-
-**4. Observe** the cluster:
-
-```sql
-SELECT * FROM pgbully.status();
-```
-
-```
- node_id │  state   │ is_leader │ leader_id │ term │ heartbeat_age_ms │ num_nodes
-─────────┼──────────┼───────────┼───────────┼──────┼──────────────────┼───────────
-       3 │ leader   │ t         │         3 │    1 │                0 │         3
-```
-
-```sql
-SELECT node_id, is_leader, reachable, last_seen FROM pgbully.cluster;
-```
-
----
-
-## Topology: every node runs it
-
-**Yes — the extension must be installed and configured on _every_ PostgreSQL
-instance that participates.** There is no central server. Each node:
-
-1. loads `pgbully` via `shared_preload_libraries`;
-2. has its own unique `pgbully.node_id`;
-3. shares the *same* `pgbully.nodes` membership list;
-4. runs one background worker that connects to the **other** nodes over libpq
-   and exchanges `ELECTION`, `COORDINATOR`, `HEARTBEAT` and `PING` messages.
-
-Those messages are delivered as ordinary SQL calls (`pgbully.rpc_*`) on the
-receiving node, so all traffic uses the normal PostgreSQL port and
-authentication. A node that cannot be reached is simply treated as down.
-
----
-
-## SQL surface
-
-| Function | Returns | Description |
-|---|---|---|
-| `pgbully.node_id()` | `int` | This node's configured id |
-| `pgbully.leader()` | `int` | Current leader's id (`NULL` if none yet) |
-| `pgbully.is_leader()` | `bool` | Is *this* node the leader? |
-| `pgbully.state()` | `text` | `follower` / `candidate` / `waiting` / `leader` |
-| `pgbully.term()` | `bigint` | Current election term/epoch |
-| `pgbully.status()` | `record` | One-row summary + counters |
-| `pgbully.peers()` | `setof record` | Per-node membership & reachability |
-| `pgbully.cluster` | view | Friendly view over `peers()` |
-| `pgbully.force_election()` | `void` | Manually trigger an election |
-
-Full reference: [docs/api.md](docs/api.md).
-
-### Cluster-manager API
-
-Alongside the native functions above, pgBully implements the vendor-neutral
-interface a cluster manager expects from any consensus backend, so an
-application written against that interface runs on pgBully unchanged:
-
-```sql
-SELECT * FROM pgbully.get_cluster_status();
-SELECT * FROM pgbully.get_nodes();
-SELECT * FROM pgbully.member_list;      -- etcdctl-style member listing
-SELECT pgbully.is_leader(), pgbully.get_leader(), pgbully.get_term();
-```
-
-It also brings a small replicated key/value store for cluster-scoped
-configuration — writes on the leader, local reads everywhere, and a node that
-was down heals itself when it returns:
-
-```sql
-SELECT pgbully.kv_put('app/mode', 'active');   -- leader only
-SELECT pgbully.kv_get('app/mode');             -- any node, local read
-```
-
-It is not a quorum store: a write is durable on the leader and best effort on
-the followers, so a partition can strand recent writes. The
-[guarantees are spelled out](docs/cluster-api.md#what-it-guarantees-and-what-it-does-not)
-in full.
-
-Full reference: [docs/cluster-api.md](docs/cluster-api.md).
+- DEB: `postgresql-<PG>-pgbully` (Ubuntu 22.04, 24.04)
+- RPM: `pgbully_<PG>` (EL 8, EL 9)
+</details>
 
 ## Configuration
 
-| GUC | Default | Description |
-|---|---|---|
-| `pgbully.node_id` | `0` | Unique id for this node (**required**, `POSTMASTER`) |
-| `pgbully.nodes` | `''` | `id:conninfo` membership list (`SIGHUP`) |
-| `pgbully.heartbeat_interval` | `1s` | Leader heartbeat cadence (`SIGHUP`) |
-| `pgbully.election_timeout` | `5s` | Silence before a follower calls an election (`SIGHUP`) |
-| `pgbully.connect_timeout` | `2s` | Per-peer contact timeout (`SIGHUP`) |
-| `pgbully.enabled` | `on` | Participate in elections (`SIGHUP`) |
+pgBully must be preloaded. Give every node the same member list and its own
+id in `postgresql.conf`:
 
-Tuning guidance: [docs/configuration.md](docs/configuration.md).
+```ini
+shared_preload_libraries = 'pgbully'
 
----
-
-## Testing
-
-```bash
-# Dependency-free: spins up a real 3-node cluster and asserts the invariants
-PG_CONFIG=/path/to/pg_config ./test/integration.sh
-
-# Canonical TAP suite (needs the IPC::Run perl module)
-make installcheck PG_CONFIG=/path/to/pg_config
+pgbully.node_id = 1
+pgbully.nodes   = '1:host=10.0.0.1 port=5432 dbname=postgres, 2:host=10.0.0.2 port=5432 dbname=postgres, 3:host=10.0.0.3 port=5432 dbname=postgres'
 ```
+
+The value must stay on one line: PostgreSQL refuses to start if a setting
+spans several lines.
+
+Nodes can also be named instead of numbered:
+
+```ini
+pgbully.name                  = 'db1'
+pgbully.initial_cluster       = 'db1=host=10.0.0.1 port=5432 dbname=postgres, db2=host=10.0.0.2 port=5432 dbname=postgres, db3=host=10.0.0.3 port=5432 dbname=postgres'
+pgbully.initial_cluster_state = 'new'      # 'existing' to join a running cluster
+```
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `pgbully.heartbeat_interval` | `1s` | How often the leader sends heartbeats |
+| `pgbully.election_timeout` | `5s` | Silence after which followers start an election |
+| `pgbully.connect_timeout` | `2s` | Timeout for each peer connection |
+| `pgbully.kv_write_timeout` | `5000ms` | How long a write waits for a majority |
+| `pgbully.data_dir` | data directory | Where the term and member list are kept |
+
+Restart the server, then run `CREATE EXTENSION pgbully;` on each node. The
+[configuration guide](docs/user-guide/configuration.md) covers every setting.
+
+## Quick start
+
+```sql
+-- Which node leads?
+SELECT node_id, state, is_leader, leader_id, term FROM pgbully.status();
+
+-- Every member and whether it is reachable
+SELECT * FROM pgbully.cluster;
+```
+
+```
+ node_id | is_self | is_leader | reachable |           last_seen           | conninfo
+---------+---------+-----------+-----------+-------------------------------+----------
+       1 | t       | f         | t         |                               | host=10.0.0.1 ...
+       2 | f       | f         | t         | 2026-12-21 10:15:02.113+00    | host=10.0.0.2 ...
+       3 | f       | t         | t         | 2026-12-21 10:15:02.410+00    | host=10.0.0.3 ...
+```
+
+Stop node 3 and node 2 is leader within `election_timeout`. Start node 3 again
+and it takes leadership back.
+
+## Usage
+
+### Key/value store
+
+Writes are accepted only on the leader (a follower raises an error naming
+it). Each write is numbered, held by the peers, and made visible everywhere
+when its transaction commits. Reads are served locally.
+
+```sql
+SELECT pgbully.kv_put('config/primary', '10.0.0.3');
+SELECT pgbully.kv_get('config/primary');
+SELECT pgbully.kv_delete('config/primary');
+```
+
+`kv_put()` and `kv_delete()` return `true` when a majority holds the write,
+`NULL` when the write is stored on the leader but a majority did not confirm
+it within `kv_write_timeout`, and `false` when nothing was written: this node
+was no longer leader, or (for `kv_delete()`) the key did not exist.
+
+### Replicated log
+
+```sql
+SELECT pgbully.replicate_entry('{"event": "failover", "to": 2}');
+SELECT pgbully.log_get_entry(1);
+SELECT * FROM pgbully.log_status;
+```
+
+### Membership
+
+```sql
+SELECT pgbully.add_node(4, '10.0.0.4', 5432);   -- run on the leader
+SELECT pgbully.remove_node(4);
+```
+
+A new node started with `initial_cluster_state = 'existing'` fetches the
+current member list from the cluster instead of using its own configuration.
+
+## How it works
+
+```
+   node 1 (follower)          node 2 (follower)          node 3 (LEADER)
+  ┌──────────────────┐       ┌──────────────────┐       ┌──────────────────┐
+  │ background worker│◀─────▶│ background worker│◀─────▶│ background worker│
+  │  kv · log · term │       │  kv · log · term │       │  kv · log · term │
+  └──────────────────┘       └──────────────────┘       └──────────────────┘
+           ▲                    heartbeats, elections, kv/log pushes  │
+           └──────────────────────── SQL RPCs over libpq ─────────────┘
+```
+
+Each node runs a background worker that calls `pgbully.rpc_*` functions on its
+peers. A follower that hears nothing for `election_timeout` sends an election
+message to every higher node. If none answers, it declares itself leader with
+a higher term. The leader's heartbeat carries its term and the latest store,
+log and member versions, so followers that fell behind catch up. See
+[architecture](docs/concepts/architecture.md) and
+[the Bully algorithm](docs/concepts/bully-algorithm.md).
+
+## Guarantees and limitations
+
+- pgBully is not a consensus protocol. During a network partition each side
+  can elect its own leader. When the partition heals, the higher term wins and
+  the other leader steps down. See [split brain](docs/concepts/split-brain.md).
+- Election is deterministic: the highest reachable id always wins, so a
+  restarted high-id node takes leadership back.
+- The store is not a quorum store. A write that returned `NULL` may still be
+  lost if the leader fails before a majority stores it, and a partition can
+  strand recent writes on the side that loses the election.
+- Store and log writes are pushed when the transaction commits. A rolled-back
+  transaction pushes nothing. `PREPARE TRANSACTION` is refused.
+
+The [limits page](docs/operations/limits.md) lists the rest.
+
+## Production deployment
+
+- Run an odd number of nodes, at least three, so a majority exists after a
+  single failure.
+- Use the same `pgbully.nodes` or `initial_cluster` on every node.
+- The role in each conninfo must be able to connect to the peer, execute the
+  `pgbully.rpc_*` functions and write the `pgbully` key/value and log tables.
+  Each node's own entry must be reachable from the node itself.
+- Keep `election_timeout` above `heartbeat_interval` plus
+  `max(2s, connect_timeout)`, with margin for each member that may be down.
+  See [best practices](docs/operations/best-practices.md).
+- Watch `pgbully.status()` and the [monitoring views](docs/operations/monitoring.md).
+
+## Troubleshooting
+
+<details>
+<summary><b>Every node says it is leader</b></summary>
+
+The nodes cannot reach each other. Check `reachable` in `pgbully.cluster`,
+then test each conninfo with `psql` from the other nodes.
+</details>
+
+<details>
+<summary><b><code>kv_put()</code> returns NULL</b></summary>
+
+The leader could not reach a majority within `kv_write_timeout`. Check that
+more than half the nodes are up and reachable.
+</details>
+
+<details>
+<summary><b>The worker does not start</b></summary>
+
+`pgbully` must be in `shared_preload_libraries`, and that setting needs a
+server restart. Check the server log for lines tagged `pgbully`.
+</details>
+
+More in [troubleshooting](docs/operations/troubleshooting.md).
 
 ## Documentation
 
-| Document | Contents |
+| | |
 |---|---|
-| [docs/index.md](docs/index.md) | Documentation home |
-| [docs/installation.md](docs/installation.md) | Build & install on PG 15–18 |
-| [docs/configuration.md](docs/configuration.md) | Every GUC, with tuning advice |
-| [docs/architecture.md](docs/architecture.md) | Workers, shared memory, transport |
-| [docs/algorithm.md](docs/algorithm.md) | The Bully algorithm, term extension, proofs of intent |
-| [docs/api.md](docs/api.md) | Complete SQL reference |
-| [docs/cluster-api.md](docs/cluster-api.md) | The cluster-manager interface |
-| [docs/operations.md](docs/operations.md) | Monitoring, failover, consistency caveats, troubleshooting |
-| [docs/faq.md](docs/faq.md) | Frequently asked questions |
-
-## Compatibility
-
-| PostgreSQL | Status |
-|---|---|
-| 18 | ✅ Supported (CI) |
-| 17 | ✅ Supported (CI) |
-| 16 | ✅ Supported (CI) |
-| 15 | ✅ Supported (CI) |
-| ≤ 14 | ❌ Not supported (`shmem_request_hook` required) |
-
-## Repository layout
-
-| Path | Contents |
-|---|---|
-| `src/` | C sources: module init, GUCs, shared memory, worker, transport, SQL functions |
-| `include/` | `pgbully.h` (shared state and prototypes) and `compat.h` (PG 15–18 shims) |
-| `sql/` | The extension install script |
-| `t/` | TAP suites, run by `make installcheck` |
-| `test/` | Dependency-free shell integration test |
-| `docs/` | Documentation, indexed by [docs/index.md](docs/index.md) |
-| `.github/` | CI workflow, issue and pull-request templates |
+| [Getting started](docs/getting-started/index.md) | Installation and a first cluster |
+| [User guide](docs/user-guide/index.md) | Configuration, operations, SQL reference |
+| [Concepts](docs/concepts/index.md) | Algorithm, architecture, replication, split brain |
+| [Operations](docs/operations/index.md) | Monitoring, best practices, limits, FAQ |
+| [Development](docs/development/index.md) | Building, testing, contributing |
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md). Please also read our
-[Code of Conduct](CODE_OF_CONDUCT.md) and the [security policy](SECURITY.md).
-For help using pgBully, start with [SUPPORT.md](SUPPORT.md).
+Bug reports and pull requests are welcome on
+[GitHub](https://github.com/pgElephant/pgbully/issues). Run `make installcheck`
+before you submit a change. See [contributing](docs/development/contributing.md).
 
 ## License
 
-Released under the [PostgreSQL License](LICENSE).
+PostgreSQL License. Copyright (c) 2026, pgEdge, Inc. See [LICENSE](LICENSE).
