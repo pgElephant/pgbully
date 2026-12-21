@@ -407,9 +407,9 @@ behaves or reports (`pgbully.set_debug`, `pgbully.test`), and the key/value
 writers, including `kv_sync`, `kv_put_local` and `kv_delete_local`.
 
 A key/value read on a follower that has fallen behind normally pulls the
-missing rows from the leader first. That writes to `pgbully.kv`, so for a
-role without write access to the table the read answers from the local copy
-instead, which may be stale.
+missing rows from the leader first. That writes to `pgbully.kv`, so in a
+read-only transaction, or for a role without write access to the table, the
+read answers from the local copy instead, which may be stale.
 
 Grant explicitly if your control plane connects as a non-superuser:
 

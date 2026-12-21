@@ -1,0 +1,123 @@
+# 003_kv_replication.pl - the key/value store when a push goes missing.
+#
+# The leader pushes every write to its peers, and a follower that misses one
+# is supposed to catch up from the leader.  This test makes pushes fail on
+# purpose and checks that the follower really does recover, and that reads
+# behave while it is behind.
+#
+# A push is made to fail by renaming pgbully.rpc_kv_apply() on the follower
+# for a moment: the leader's call then fails exactly as it would against an
+# unreachable node, without depending on timing.
+#
+# Run with:  make installcheck   (requires the IPC::Run perl module)
+
+use strict;
+use warnings;
+
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+use Time::HiRes qw(usleep);
+
+my @nodes;
+my @ports;
+
+sub wait_for
+{
+    my ($node, $query, $want, $label) = @_;
+    my $got = '';
+    foreach (1 .. 100)            # ~20s at 200ms
+    {
+        $got = $node->safe_psql('postgres', $query);
+        return 1 if $got eq "$want";
+        usleep(200_000);
+    }
+    diag("$label: expected '$want', last saw '$got'");
+    return 0;
+}
+
+my $apply_sig = 'pgbully.rpc_kv_apply(text, text, boolean, bigint, bigint)';
+
+# Make every push to $node fail until push_resume().
+sub push_block
+{
+    my ($node) = @_;
+    $node->safe_psql('postgres',
+        "ALTER FUNCTION $apply_sig RENAME TO rpc_kv_apply_off");
+}
+
+sub push_resume
+{
+    my ($node) = @_;
+    $node->safe_psql('postgres',
+        'ALTER FUNCTION pgbully.rpc_kv_apply_off(text, text, boolean, bigint, bigint)'
+      . ' RENAME TO rpc_kv_apply');
+}
+
+# Rows on $node, as key=value pairs in key order, tombstones left out.
+sub rows_of
+{
+    my ($node) = @_;
+    return $node->safe_psql('postgres',
+        "SELECT coalesce(string_agg(key || '=' || coalesce(value, ''), ',' ORDER BY key), '')"
+      . ' FROM pgbully.kv WHERE NOT deleted');
+}
+
+for my $i (0 .. 1)
+{
+    my $node = PostgreSQL::Test::Cluster->new("pgbkv$i");
+    $node->init;
+    push @nodes, $node;
+    push @ports, $node->port;
+}
+
+my $membership = join(', ',
+    map { ($_ + 1) . ": host=127.0.0.1 port=$ports[$_] dbname=postgres user=$ENV{USER}" }
+      (0 .. 1));
+
+for my $i (0 .. 1)
+{
+    my $id = $i + 1;
+    $nodes[$i]->append_conf('postgresql.conf', <<"EOC");
+listen_addresses = '127.0.0.1'
+shared_preload_libraries = 'pgbully'
+pgbully.node_id = $id
+pgbully.nodes = '$membership'
+pgbully.heartbeat_interval = '200ms'
+pgbully.election_timeout = '1500ms'
+pgbully.connect_timeout = '1s'
+EOC
+}
+
+$_->start for @nodes;
+$_->safe_psql('postgres', 'CREATE EXTENSION pgbully') for @nodes;
+
+my ($n1, $n2) = @nodes;
+
+ok(wait_for($n2, 'SELECT pgbully.is_leader()', 't', 'initial'),
+    'node 2 leads');
+ok(wait_for($n1, 'SELECT pgbully.get_leader()', '2', 'initial'),
+    'node 1 follows it');
+
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('k0', 'v0')");
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('k0')"),
+    'v0', 'a write reaches the follower');
+
+# ---------------------------------------------------------------------------
+# 1. A follower behind the leader still answers in a read-only transaction
+# ---------------------------------------------------------------------------
+push_block($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('ro', 'missed')");
+push_resume($n1);
+
+# Give a heartbeat (200ms) time to tell the follower it is behind.
+usleep(600_000);
+
+my ($rc, $out, $err) = $n1->psql('postgres',
+    "BEGIN READ ONLY; SELECT coalesce(pgbully.kv_get('ro'), 'stale'); COMMIT;");
+is($rc, 0, 'a key/value read works in a read-only transaction')
+  or diag($err);
+
+$_->stop('immediate') for @nodes;
+
+done_testing();

@@ -14,6 +14,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- A follower that is behind no longer fails key/value reads in a read-only
+  transaction; it answers from its local copy (#27).
+- A non-participating higher-id node (disabled, or not a member) no longer
+  blocks every election, and a leader that went silent is no longer reported
+  once the election timeout fires (#25).
+- A `postgresql://` URI in `pgbully.nodes` no longer leaves the peer
+  unreachable (#28).
 - `pgbully.kv_get()` and `pgbully.kv_list_keys()` no longer return memory
   freed by `SPI_finish()`; on an assert-enabled server they returned an empty
   string (#19).

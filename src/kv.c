@@ -507,7 +507,12 @@ freshen(void)
               PgbCtl->leader_kv_version > PgbCtl->kv_version);
     LWLockRelease(PgbCtl->lock);
 
-    if (behind && may_write_store())
+    /*
+     * Catching up writes to the table, which a read-only transaction -- on a
+     * hot standby too -- may not do.  Answer from the local copy instead;
+     * the next read-write read, or the leader's next write, catches up.
+     */
+    if (behind && !XactReadOnly && may_write_store())
         catch_up();
 }
 
