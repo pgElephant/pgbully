@@ -86,6 +86,7 @@ pgbully.nodes = '$membership'
 pgbully.heartbeat_interval = '200ms'
 pgbully.election_timeout = '1500ms'
 pgbully.connect_timeout = '1s'
+max_prepared_transactions = 2
 EOC
 }
 
@@ -231,6 +232,50 @@ usleep(1_500_000);    # heartbeats, and the follower's offers, run meanwhile
 is(rows_of($n2), '', 'the restarted leader did not take the reset rows back');
 $n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
 is(rows_of($n1), '', 'and the follower drops them once it syncs');
+
+# ---------------------------------------------------------------------------
+# 7. Writes reach the peers only when the leader commits
+# ---------------------------------------------------------------------------
+sub pushed
+{
+    my ($key) = @_;
+    return $n1->safe_psql('postgres',
+        "SELECT count(*) FROM pgbully.kv WHERE key = '$key'");
+}
+
+$n2->safe_psql('postgres',
+    "BEGIN; SELECT pgbully.kv_put('ghost', 'x'); ROLLBACK;");
+is(pushed('ghost'), '0', 'a rolled-back write is not pushed');
+
+$n2->safe_psql('postgres', q{
+    BEGIN;
+    SELECT pgbully.kv_put('kept', '1');
+    SAVEPOINT s;
+    SELECT pgbully.kv_put('dropped', '1');
+    ROLLBACK TO s;
+    COMMIT;
+});
+is(pushed('kept'), '1', 'a committed write is pushed');
+is(pushed('dropped'), '0', 'but not one rolled back to a savepoint');
+
+my $bg = $n2->background_psql('postgres');
+$bg->query_safe("BEGIN");
+$bg->query_safe("SELECT pgbully.kv_put('late', '1')");
+is(pushed('late'), '0', 'an open transaction has pushed nothing');
+$bg->query_safe("COMMIT");
+is(pushed('late'), '1', 'and pushes the write when it commits');
+$bg->quit;
+
+my ($rc, $out, $err) = $n2->psql('postgres', q{
+    BEGIN;
+    SELECT pgbully.kv_put('prepared', '1');
+    PREPARE TRANSACTION 'kv';
+});
+like($err, qr/cannot PREPARE a transaction that has written/,
+    'PREPARE TRANSACTION is refused after a write');
+is($n2->safe_psql('postgres', 'SELECT count(*) FROM pg_prepared_xacts'),
+    '0', 'and nothing is left prepared');
+is(rows_of($n1), rows_of($n2), 'both nodes hold the same rows');
 
 $_->stop('immediate') for @nodes;
 

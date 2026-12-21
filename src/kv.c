@@ -58,6 +58,7 @@
 #include "utils/builtins.h"
 #include "utils/json.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 
 #include "compat.h"
 #include "pgbully.h"
@@ -431,6 +432,158 @@ replicate_row(const char *key, const char *value, bool deleted,
     return acked;
 }
 
+/* -------------------------------------------------------------------------
+ * Replication at commit
+ *
+ * A write is pushed to the peers only once the leader's transaction commits.
+ * The pushes go over separate autocommit connections, so sending them from
+ * inside the transaction would hand the peers a row the leader might still
+ * roll back -- and a peer, once it has a row, keeps it.  Each write queues
+ * its push instead, and the commit callback sends the queue.
+ *
+ * The queue lives in TopTransactionContext and is dropped on abort.  Every
+ * entry remembers the subtransaction that queued it, so rolling back to a
+ * savepoint drops that savepoint's pushes and keeps the rest.
+ * ------------------------------------------------------------------------- */
+
+typedef struct PendingPush
+{
+    char       *key;
+    char       *value;
+    bool        deleted;
+    int64       version;
+    int64       term;
+    int         level;          /* transaction nest level that queued it */
+} PendingPush;
+
+static List *pending_pushes = NIL;
+static bool push_callbacks_registered = false;
+
+static void
+send_pending(List *pushes)
+{
+    ListCell   *lc;
+
+    foreach(lc, pushes)
+    {
+        PendingPush *pp = (PendingPush *) lfirst(lc);
+
+        replicate_row(pp->key, pp->value, pp->deleted, pp->version, pp->term);
+    }
+}
+
+static void
+push_xact_callback(XactEvent event, void *arg)
+{
+    List       *pushes = pending_pushes;
+
+    switch (event)
+    {
+        case XACT_EVENT_PRE_PREPARE:
+            /*
+             * COMMIT PREPARED may run in another session, or after a restart,
+             * where nothing would send the queue; the peers would silently
+             * miss the writes.
+             */
+            if (pushes != NIL)
+                ereport(ERROR,
+                        (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                         errmsg("cannot PREPARE a transaction that has written to the pgBully key/value store")));
+            break;
+
+        case XACT_EVENT_COMMIT:
+            pending_pushes = NIL;
+            if (pushes == NIL)
+                break;
+
+            /*
+             * The transaction has committed, so an error here could not undo
+             * it; it would only turn into a PANIC.  Pushing is best effort
+             * anyway -- a peer that misses one pulls it later -- so report the
+             * failure and move on.
+             */
+            PG_TRY();
+            {
+                send_pending(pushes);
+            }
+            PG_CATCH();
+            {
+                FlushErrorState();
+                ereport(WARNING,
+                        (errmsg("pgbully: could not push committed key/value writes to the peers"),
+                         errdetail("The peers will pull them when they next catch up.")));
+            }
+            PG_END_TRY();
+            break;
+
+        case XACT_EVENT_ABORT:
+        case XACT_EVENT_PREPARE:
+            pending_pushes = NIL;
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void
+push_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+                      SubTransactionId parentSubid, void *arg)
+{
+    int         level = GetCurrentTransactionNestLevel();
+    ListCell   *lc;
+
+    if (pending_pushes == NIL)
+        return;
+
+    if (event == SUBXACT_EVENT_ABORT_SUB)
+    {
+        foreach(lc, pending_pushes)
+        {
+            if (((PendingPush *) lfirst(lc))->level >= level)
+                pending_pushes = foreach_delete_current(pending_pushes, lc);
+        }
+    }
+    else if (event == SUBXACT_EVENT_COMMIT_SUB)
+    {
+        /* The parent now owns them. */
+        foreach(lc, pending_pushes)
+        {
+            PendingPush *pp = (PendingPush *) lfirst(lc);
+
+            if (pp->level >= level)
+                pp->level = level - 1;
+        }
+    }
+}
+
+/* Queue a row to be pushed to every peer when this transaction commits. */
+static void
+queue_push(const char *key, const char *value, bool deleted,
+           int64 version, int64 term)
+{
+    MemoryContext old;
+    PendingPush *pp;
+
+    if (!push_callbacks_registered)
+    {
+        RegisterXactCallback(push_xact_callback, NULL);
+        RegisterSubXactCallback(push_subxact_callback, NULL);
+        push_callbacks_registered = true;
+    }
+
+    old = MemoryContextSwitchTo(TopTransactionContext);
+    pp = palloc(sizeof(PendingPush));
+    pp->key = pstrdup(key);
+    pp->value = value ? pstrdup(value) : NULL;
+    pp->deleted = deleted;
+    pp->version = version;
+    pp->term = term;
+    pp->level = GetCurrentTransactionNestLevel();
+    pending_pushes = lappend(pending_pushes, pp);
+    MemoryContextSwitchTo(old);
+}
+
 /*
  * Pull whatever this node is missing from the leader.  Called before a read
  * on a follower that has seen the leader advertise a higher version.  Caller
@@ -725,7 +878,7 @@ pgbully_kv_put(PG_FUNCTION_ARGS)
 
         bump(&PgbCtl->kv_puts);
 
-        replicate_row(key, value, false, version, term);
+        queue_push(key, value, false, version, term);
     }
     PG_CATCH();
     {
@@ -794,7 +947,7 @@ pgbully_kv_delete(PG_FUNCTION_ARGS)
         {
             bump(&PgbCtl->kv_deletes);
 
-            replicate_row(key, NULL, true, version, term);
+            queue_push(key, NULL, true, version, term);
         }
     }
     PG_CATCH();
@@ -875,12 +1028,8 @@ pgbully_kv_compact(PG_FUNCTION_ARGS)
 Datum
 pgbully_kv_reset(PG_FUNCTION_ARGS)
 {
-    PgbPeer     peers[PGBULLY_MAX_NODES];
-    int         npeers;
-    int32       my_id;
     int64       version;
     int64       term;
-    int         i;
     int64       cmd;
     MemoryContext caller_cxt = CurrentMemoryContext;
 
@@ -903,25 +1052,16 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
     }
     PG_END_TRY();
 
-    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
     term = PgbCtl->term;
-    npeers = PgbCtl->npeers;
-    my_id = PgbCtl->my_node_id;
-    memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);
     LWLockRelease(PgbCtl->lock);
 
-    for (i = 0; i < npeers; i++)
-    {
-        if (!peers[i].in_use || peers[i].node_id == my_id)
-            continue;
-        CHECK_FOR_INTERRUPTS();
-        /*
-         * An empty key is the agreed "drop everything" marker.  It has to
-         * carry the current term and the bumped version, or the peer fences
-         * it out exactly as it would a deposed leader's write.
-         */
-        pgbully_send_kv_apply(&peers[i], "", NULL, true, version, term);
-    }
+    /*
+     * An empty key is the agreed "drop everything" marker.  It has to carry
+     * the current term and the bumped version, or the peer fences it out
+     * exactly as it would a deposed leader's write.
+     */
+    queue_push("", NULL, true, version, term);
 
     pgbully_command_finish(cmd, PGB_CMD_APPLIED, NULL);
     PG_RETURN_BOOL(true);

@@ -14,6 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- `kv_put()`, `kv_delete()` and `kv_reset()` push to the peers when the
+  leader's transaction commits instead of before; a rolled-back write no
+  longer reaches the followers, and `PREPARE TRANSACTION` is refused after
+  a key/value write (#22).
 - A follower that missed a `kv_reset()` now receives it when it catches up,
   and can no longer push the rows the reset dropped back into the leader
   (#24).
