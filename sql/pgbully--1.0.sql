@@ -467,7 +467,8 @@ SELECT pg_catalog.pg_extension_config_dump('pgbully.kv', '');
 -- numbers the followers already hold.  One row at most.
 CREATE TABLE pgbully.kv_state (
     id          boolean     PRIMARY KEY DEFAULT true CHECK (id),
-    high_water  bigint      NOT NULL DEFAULT 0
+    high_water  bigint      NOT NULL DEFAULT 0,
+    synced      bigint      NOT NULL DEFAULT 0
 );
 
 SELECT pg_catalog.pg_extension_config_dump('pgbully.kv_state', '');

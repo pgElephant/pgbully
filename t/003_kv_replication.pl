@@ -172,6 +172,32 @@ cmp_ok($n2->safe_psql('postgres',
 is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('after')"),
     'reset', 'and reaches the follower');
 
+# ---------------------------------------------------------------------------
+# 4. A lost push is pulled even after a later push arrives
+# ---------------------------------------------------------------------------
+push_block($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('hole', 'filled')");
+push_resume($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('past', 'hole')");
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('past')"),
+    'hole', 'the later push lands on the follower');
+usleep(600_000);    # let a heartbeat advertise the leader's version
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('hole')"),
+    'filled', 'and the read pulls the one that was lost');
+
+# The same with a follower restart in between: the hole must survive it.
+push_block($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('hole2', 'filled')");
+push_resume($n1);
+$n2->safe_psql('postgres', "SELECT pgbully.kv_put('past2', 'hole')");
+$n1->restart;
+ok(wait_for($n1, 'SELECT pgbully.get_leader()', '2', 'after follower restart'),
+    'the restarted follower finds the leader');
+usleep(600_000);
+is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('hole2')"),
+    'filled', 'and still pulls the push it lost before the restart');
+is(rows_of($n1), rows_of($n2), 'both nodes hold the same rows');
+
 $_->stop('immediate') for @nodes;
 
 done_testing();

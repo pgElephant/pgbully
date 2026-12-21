@@ -157,8 +157,15 @@ typedef struct PgbShared
      * maintain it: the leader's kv_put()/kv_delete() bump it, a follower's
      * rpc_kv_apply() raises it.  The leader advertises it on every heartbeat
      * so a follower can tell it has fallen behind and pull what it missed.
+     *
+     * kv_synced is the contiguous low-water mark: every version up to it is
+     * here.  kv_version alone cannot say that, since a push that arrives
+     * after one that failed raises it past the hole.  A follower is behind
+     * when the leader advertises more than kv_synced, and catches up from
+     * there.
      */
     int64           kv_version;         /* highest version applied here */
+    int64           kv_synced;          /* every version up to this is here */
     int64           leader_kv_version;  /* last version the leader advertised */
     bool            kv_seeded;          /* kv_version re-read from the table */
 

@@ -150,14 +150,16 @@ require_leader(const char *what)
  * pgbully.kv_state keeps the high-water mark across both.
  */
 static int64
-max_stored_version(void)
+max_stored_version(int64 *synced)
 {
     int64       v = 0;
     int         rc;
 
+    *synced = 0;
     rc = SPI_execute("SELECT greatest("
                      " (SELECT coalesce(max(version), 0) FROM pgbully.kv),"
-                     " (SELECT coalesce(max(high_water), 0) FROM pgbully.kv_state))",
+                     " (SELECT coalesce(max(high_water), 0) FROM pgbully.kv_state)),"
+                     " (SELECT coalesce(max(synced), 0) FROM pgbully.kv_state)",
                      true, 1);
     if (rc == SPI_OK_SELECT && SPI_processed == 1)
     {
@@ -167,6 +169,10 @@ max_stored_version(void)
 
         if (!isnull)
             v = DatumGetInt64(d);
+        d = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2,
+                          &isnull);
+        if (!isnull)
+            *synced = DatumGetInt64(d);
     }
     return v;
 }
@@ -184,6 +190,7 @@ static void
 ensure_seeded(void)
 {
     int64       seed;
+    int64       synced;
     bool        needed;
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
@@ -193,13 +200,15 @@ ensure_seeded(void)
     if (!needed)
         return;
 
-    seed = max_stored_version();
+    seed = max_stored_version(&synced);
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     if (!PgbCtl->kv_seeded)
     {
         if (seed > PgbCtl->kv_version)
             PgbCtl->kv_version = seed;
+        if (synced > PgbCtl->kv_synced)
+            PgbCtl->kv_synced = synced;
         PgbCtl->kv_seeded = true;
     }
     LWLockRelease(PgbCtl->lock);
@@ -218,39 +227,66 @@ next_version(void)
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     v = ++PgbCtl->kv_version;
+    PgbCtl->kv_synced = v;     /* the leader's own versions have no holes */
     LWLockRelease(PgbCtl->lock);
 
     return v;
 }
 
-/* Record that this node has applied everything up to version v. */
+/*
+ * Persist the marks: raise the high-water mark to at least high and the
+ * contiguous mark to at least synced.  Pass 0 to leave one alone.  Caller
+ * must be inside SPI.
+ */
 static void
-note_applied(int64 v)
+raise_marks(int64 high, int64 synced)
 {
-    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
-    if (v > PgbCtl->kv_version)
-        PgbCtl->kv_version = v;
-    PgbCtl->kv_seeded = true;
-    LWLockRelease(PgbCtl->lock);
+    Oid         types[2] = {INT8OID, INT8OID};
+    Datum       values[2];
+
+    values[0] = Int64GetDatum(high);
+    values[1] = Int64GetDatum(synced);
+    SPI_execute_with_args(
+        "INSERT INTO pgbully.kv_state AS s (high_water, synced) VALUES ($1, $2)"
+        " ON CONFLICT (id) DO UPDATE"
+        "    SET high_water = greatest(s.high_water, excluded.high_water),"
+        "        synced = greatest(s.synced, excluded.synced)"
+        "  WHERE excluded.high_water > s.high_water"
+        "     OR excluded.synced > s.synced",
+        2, types, values, NULL, false, 0);
 }
 
-/*
- * Raise the persisted high-water mark to at least v.  Caller must be inside
- * SPI.
- */
 static void
 raise_high_water(int64 v)
 {
-    Oid         types[1] = {INT8OID};
-    Datum       values[1];
+    raise_marks(v, 0);
+}
 
-    values[0] = Int64GetDatum(v);
-    SPI_execute_with_args(
-        "INSERT INTO pgbully.kv_state AS s (high_water) VALUES ($1)"
-        " ON CONFLICT (id) DO UPDATE"
-        "    SET high_water = greatest(s.high_water, excluded.high_water)"
-        "  WHERE excluded.high_water > s.high_water",
-        1, types, values, NULL, false, 0);
+/*
+ * Record that this node holds version v and, when contiguous is true, every
+ * version below it as well.  Otherwise the contiguous mark moves only when v
+ * is the very next version: a push that arrives after one that was lost
+ * leaves the hole visible, so the next read pulls it.  Caller must be inside
+ * SPI.
+ */
+static void
+note_applied(int64 v, bool contiguous)
+{
+    int64       synced = 0;
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    if (v > PgbCtl->kv_version)
+        PgbCtl->kv_version = v;
+    if (contiguous ? v > PgbCtl->kv_synced : v == PgbCtl->kv_synced + 1)
+    {
+        PgbCtl->kv_synced = v;
+        synced = v;
+    }
+    PgbCtl->kv_seeded = true;
+    LWLockRelease(PgbCtl->lock);
+
+    if (synced > 0)
+        raise_marks(0, synced);
 }
 
 /*
@@ -361,7 +397,7 @@ catch_up(void)
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     leader_id = PgbCtl->leader_id;
-    from = PgbCtl->kv_version;
+    from = PgbCtl->kv_synced;
     advertised = PgbCtl->leader_kv_version;
     if (leader_id != PGBULLY_NO_LEADER && leader_id != PgbCtl->my_node_id)
     {
@@ -405,9 +441,17 @@ catch_up(void)
     PgbCtl->repl_received += n;
     LWLockRelease(PgbCtl->lock);
 
-    if (highest > 0)
+    /*
+     * The leader had everything up to what it advertised before we asked, so
+     * this node now does too: a version missing from the answer belonged to
+     * a key that has since been written again.
+     */
+    if (advertised > highest)
+        highest = advertised;
+    note_applied(highest, true);
+
+    if (n > 0)
     {
-        note_applied(highest);
         ereport(DEBUG1,
                 (errmsg("pgbully: caught up %d key(s) from node %d",
                         n, leader_id)));
@@ -538,7 +582,7 @@ freshen(void)
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     behind = (PgbCtl->state != PGB_LEADER &&
-              PgbCtl->leader_kv_version > PgbCtl->kv_version);
+              PgbCtl->leader_kv_version > PgbCtl->kv_synced);
     LWLockRelease(PgbCtl->lock);
 
     /*
@@ -612,7 +656,6 @@ pgbully_kv_put(PG_FUNCTION_ARGS)
         store_row(key, value, false, version, term);
         SPI_finish();
 
-        note_applied(version);
         bump(&PgbCtl->kv_puts);
 
         replicate_row(key, value, false, version, term);
@@ -682,7 +725,6 @@ pgbully_kv_delete(PG_FUNCTION_ARGS)
 
         if (existed)
         {
-            note_applied(version);
             bump(&PgbCtl->kv_deletes);
 
             replicate_row(key, NULL, true, version, term);
@@ -785,7 +827,7 @@ pgbully_kv_reset(PG_FUNCTION_ARGS)
         /* A new version, so followers see a change and never a rewind. */
         version = next_version();
         SPI_execute("DELETE FROM pgbully.kv", false, 0);
-        raise_high_water(version);
+        raise_marks(version, version);
         SPI_finish();
     }
     PG_CATCH();
@@ -1194,7 +1236,7 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
     if (key[0] == '\0' && deleted)
     {
         SPI_execute("DELETE FROM pgbully.kv", false, 0);
-        raise_high_water(version);
+        raise_marks(version, version);
         SPI_finish();
 
         /*
@@ -1205,6 +1247,7 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
          */
         LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
         PgbCtl->kv_version = version;
+        PgbCtl->kv_synced = version;
         PgbCtl->leader_kv_version = version;
         PgbCtl->kv_seeded = true;
         now_at = PgbCtl->kv_version;
@@ -1214,9 +1257,8 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
     }
 
     store_row(key, value, deleted, version, term);
+    note_applied(version, false);
     SPI_finish();
-
-    note_applied(version);
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     now_at = PgbCtl->kv_version;

@@ -14,6 +14,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   copy of the store without replicating (#8).
 
 ### Fixed
+- A follower that lost a push no longer keeps the hole once a later push
+  arrives; it tracks the highest version below which it holds every row and
+  catches up from there (#21).
 - `kv_reset()` no longer lets a restarted leader reissue versions it had
   already used; a new `pgbully.kv_state` table keeps the highest version seen
   (#23).

@@ -255,7 +255,7 @@ cannot offer what a Raft-backed one does. It offers this instead:
 | **Writes** | Accepted **only on the leader**. A write on a follower raises, naming the leader, rather than being forwarded — so you always know which node took your data. |
 | **Ordering** | Every write takes the next version from a counter the leader owns and carries the term it was written under. A peer applies a row only if the term is at least its own and the version beats what it holds, so a deposed leader's late writes are dropped on arrival. |
 | **Replication** | The writing backend pushes the row to every reachable peer before returning. Best effort: an unreachable peer does not fail the write. |
-| **Catch-up** | The leader advertises its version on every heartbeat. A follower that is behind pulls what it missed before answering a read; a follower that is *ahead* — because it led while the current leader was down — pushes what the leader is missing. A node that was down heals in both directions. |
+| **Catch-up** | The leader advertises its version on every heartbeat. A follower that is behind pulls what it missed before answering a read. "Behind" is measured from the highest version below which it holds *every* row, not from the highest version it holds, so a push that was lost is pulled even after later pushes arrived; that mark is kept in `pgbully.kv_state` and survives a restart. Conversely, a follower that is *ahead* — because it led while the current leader was down — pushes what the leader is missing. A node that was down heals in both directions. |
 | **Reads** | Local, and so may be stale by up to one heartbeat. |
 
 > **This is not a quorum store.** A write is durable on the leader and best
