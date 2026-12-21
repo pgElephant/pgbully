@@ -37,6 +37,10 @@ fails the next highest takes over. No external coordinator is needed.
 
 ## Installation
 
+> `main` is the development line for pgBully 2.0 and is not released. For
+> production use the [1.0 release](https://github.com/pgElephant/pgbully/releases/tag/v1.0)
+> or the `V1_STABLE` branch.
+
 <details open>
 <summary><b>From source</b></summary>
 

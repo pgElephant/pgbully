@@ -40,7 +40,7 @@
 #include "storage/lwlock.h"
 
 /* Extension version, reported by pgbully_get_version(). */
-#define PGBULLY_VERSION         "1.0"
+#define PGBULLY_VERSION         "2.0"
 
 #define PGBULLY_MAX_NODES       64
 #define PGBULLY_CONNINFO_LEN    512

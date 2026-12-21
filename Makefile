@@ -2,14 +2,14 @@
 # Supports PostgreSQL 15, 16, 17, 18.
 
 EXTENSION   = pgbully
-EXTVERSION  = 1.0
+EXTVERSION  = 2.0
 PGFILEDESC  = "pgBully - distributed leader election (Bully algorithm) for PostgreSQL"
 
 MODULE_big  = pgbully
 OBJS        = src/pgbully.o src/config.o src/shmem.o src/transport.o src/worker.o src/rpc.o src/log.o \
               src/cluster_api.o src/kv.o src/commands.o src/membership.o
 
-DATA        = sql/pgbully--1.0.sql
+DATA        = sql/pgbully--2.0.sql
 
 # Multi-node leader election cannot be exercised by single-backend pg_regress,
 # so the regression suite is TAP-based (PostgreSQL::Test::Cluster).

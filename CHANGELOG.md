@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Development toward 2.0 on `main`. Version 1.0 is maintained on `V1_STABLE`.
+
 ## [1.0] - 2026-12-21
 
 Initial release.

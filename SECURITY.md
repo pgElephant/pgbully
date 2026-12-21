@@ -2,13 +2,14 @@
 
 ## Supported versions
 
-Security fixes are provided for the latest released minor version of pgBully,
-built against currently-supported PostgreSQL releases (15, 16, 17, 18).
+Security fixes are provided for the latest release of pgBully, built against
+currently-supported PostgreSQL releases (15, 16, 17, 18). Fixes for 1.0 are
+made on the `V1_STABLE` branch.
 
 | Version | Supported |
 |---|---|
-| 1.0.x | ✅ |
-| < 1.0 | ❌ |
+| 1.0 (`V1_STABLE`) | ✅ |
+| 2.0 (`main`, in development, not released) | ❌ |
 
 ## Reporting a vulnerability
 

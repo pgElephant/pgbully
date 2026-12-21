@@ -88,7 +88,7 @@ my ($n1, $n2) = @nodes;
 # ---------------------------------------------------------------------------
 is($n1->safe_psql('postgres',
         "SELECT extversion FROM pg_extension WHERE extname = 'pgbully'"),
-    '1.0', 'pgbully installs at 1.0');
+    '2.0', 'pgbully installs at 2.0');
 
 like($n1->safe_psql('postgres', 'SELECT pgbully.get_version()'),
     qr/^pgbully-\d/, 'pgbully.get_version() is <name>-<version>');

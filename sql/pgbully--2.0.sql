@@ -1,4 +1,4 @@
-/* pgbully--1.0.sql */
+/* pgbully--2.0.sql */
 
 -- Guard against loading the bare script.
 \echo Use "CREATE EXTENSION pgbully" to load this file. \quit

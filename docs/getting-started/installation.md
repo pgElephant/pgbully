@@ -57,7 +57,7 @@ copies three files into the directories `pg_config` reports:
 |---|---|
 | `pgbully.so` (`.dylib` on macOS) | `$(pg_config --pkglibdir)` |
 | `pgbully.control` | `$(pg_config --sharedir)/extension/` |
-| `pgbully--1.0.sql` | `$(pg_config --sharedir)/extension/` |
+| `pgbully--<version>.sql` | `$(pg_config --sharedir)/extension/` |
 
 Building for several PostgreSQL versions, and building the packages yourself,
 are covered in [building](../development/building.md).

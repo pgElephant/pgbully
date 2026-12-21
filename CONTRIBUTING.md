@@ -52,7 +52,7 @@ how the parts fit together in
   warnings.
 - Guard all shared-memory access with `PgbShared->lock`.
 - Add every new SQL function to the privilege block at the end of
-  `sql/pgbully--1.0.sql`.
+  `sql/pgbully--2.0.sql`.
 
 ## Submitting changes
 

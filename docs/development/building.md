@@ -13,7 +13,7 @@ sudo make install PG_CONFIG=/path/to/pg_config
 
 The `Makefile` builds one shared library, `pgbully`, from the sources in
 `src/`, links it against libpq, and installs it with `pgbully.control` and
-`sql/pgbully--1.0.sql`. It refuses to build against PostgreSQL older than
+`sql/pgbully--2.0.sql`. It refuses to build against PostgreSQL older than
 15, which lacks the `shmem_request_hook` pgBully needs.
 
 The same sources build against PostgreSQL 15, 16, 17 and 18. Differences
@@ -55,15 +55,17 @@ PGXS appends `COPT` to the compiler flags.
 | `src/membership.c` | leader-owned, persisted membership |
 | `src/cluster_api.c`, `src/commands.c` | the cluster-manager interface and the command ring |
 | `include/pgbully.h`, `include/compat.h` | shared declarations and the PostgreSQL 15 to 18 shims |
-| `sql/pgbully--1.0.sql` | the extension script |
+| `sql/pgbully--2.0.sql` | the extension script |
 
 [Architecture](../concepts/architecture.md) explains how the parts fit
 together.
 
 ### The extension version
 
-The extension is at version 1.0. Changes to its SQL objects are made in
-`sql/pgbully--1.0.sql` directly; there are no upgrade scripts.
+`main` is the development line for version 2.0, which is not released.
+Changes to its SQL objects are made in `sql/pgbully--2.0.sql` directly; there
+are no upgrade scripts yet. Version 1.0 is released and maintained on the
+`V1_STABLE` branch, where fixes are back-patched.
 
 ## Packaging
 

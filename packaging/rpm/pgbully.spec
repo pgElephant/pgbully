@@ -9,7 +9,7 @@
 %global debug_package %{nil}
 
 Name:           %{sname}_%{pgmajorversion}
-Version:        1.0
+Version:        2.0
 Release:        1%{?dist}
 Summary:        Bully-algorithm leader election for PostgreSQL %{pgmajorversion}
 License:        PostgreSQL
@@ -49,5 +49,8 @@ listed in shared_preload_libraries.
 %{pginstdir}/share/extension/pgbully--*.sql
 
 %changelog
+* Mon Dec 21 2026 pgEdge, Inc. <support@pgedge.com> - 2.0-1
+- Development version 2.0.
+
 * Mon Dec 21 2026 pgEdge, Inc. <support@pgedge.com> - 1.0-1
 - pgBully 1.0.

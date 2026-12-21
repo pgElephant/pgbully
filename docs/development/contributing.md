@@ -31,8 +31,9 @@ style.
 - Take `PgbShared->lock` for every access to shared memory, and make no
   libpq calls while holding it.
 - Add every new SQL function to the privilege block at the end of
-  `sql/pgbully--1.0.sql`, and grant it to `PUBLIC` only if it is read-only.
-  The extension stays at version 1.0: change the script in place.
+  `sql/pgbully--2.0.sql`, and grant it to `PUBLIC` only if it is read-only.
+  `main` is version 2.0 in development: change the script in place. Fixes
+  for the 1.0 release are back-patched to `V1_STABLE`.
 
 ## Commit messages
 
