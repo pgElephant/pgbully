@@ -84,10 +84,16 @@ behind, its messages are rejected, and its own heartbeat replies tell it to
 resign. [Split brain](split-brain.md) walks through a partition and its
 healing step by step.
 
-pgBully also ignores leadership claims from nodes outside the membership: a
+pgBully also refuses leadership claims from nodes outside the membership: a
 COORDINATOR from a non-member is dropped, and so is a HEARTBEAT unless it
-carries a newer membership list than the receiver's. A node removed while it
-was down therefore cannot take the cluster over when it returns.
+carries a newer membership list than the receiver's. If the receiver's list
+is newer than the sender's, the sender has been removed, and either message
+is answered with a term above the sender's, so the sender steps down; it then
+pulls the receiver's membership, finds itself left out, and stops taking
+part. The
+members also refuse key/value, log and membership calls from a non-member,
+whatever term it claims. A node removed while it was down therefore cannot
+take the cluster over when it returns.
 
 ## The bully reasserts itself
 

@@ -33,7 +33,7 @@ sub wait_for
     return 0;
 }
 
-my $row_args = 'text, text, boolean, bigint, bigint';
+my $row_args = 'text, text, boolean, bigint, bigint, integer';
 
 sub push_block
 {

@@ -77,8 +77,9 @@ leader can see it. Check `pgbully.peers()` from each side: a one-way path (A
 reaches B but B does not reach A) keeps a lower-id node from hearing the
 higher-id leader. Once connectivity is restored, the term resolves it; see
 [split brain](../concepts/split-brain.md). A node removed while it was down
-can also report itself as leader of its old membership; the other members
-ignore it.
+can report itself as leader of its old membership for a moment when it
+returns; the members tell it to step down, it picks up their newer list, and
+goes idle.
 
 ## A new node stays passive
 

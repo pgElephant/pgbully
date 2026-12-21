@@ -205,7 +205,8 @@ indexes dense and every copy identical to the leader's.
 
 The appending backend then pushes the entry to every reachable member with
 `rpc_log_apply()`. A member refuses an entry from a sender whose term is
-older than its own, so a deposed leader cannot write through it. Where a
+older than its own, so a deposed leader cannot write through it, and from a
+sender that is not a member, so a removed node cannot either. Where a
 member already holds a different entry at the same index, it keeps the one
 with the higher term.
 

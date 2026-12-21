@@ -36,7 +36,7 @@ sub wait_for
     return 0;
 }
 
-my $apply_sig = 'pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint)';
+my $apply_sig = 'pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint, integer)';
 
 sub push_block
 {
@@ -49,7 +49,7 @@ sub push_resume
 {
     my ($node) = @_;
     $node->safe_psql('postgres',
-        'ALTER FUNCTION pgbully.rpc_log_apply_off(bigint, bigint, text, bigint, bigint)'
+        'ALTER FUNCTION pgbully.rpc_log_apply_off(bigint, bigint, text, bigint, bigint, integer)'
       . ' RENAME TO rpc_log_apply');
 }
 

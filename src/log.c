@@ -1053,11 +1053,12 @@ pgbully_log_sync_with_leader(PG_FUNCTION_ARGS)
  * ------------------------------------------------------------------------- */
 
 /*
- * rpc_log_apply(log_index, term, data, commit_index, leader_term) -> bigint
+ * rpc_log_apply(log_index, term, data, commit_index, leader_term,
+ *               sender_id) -> bigint
  *
  * One entry from the leader -- or from this node itself, when it is the
  * leader storing its own entry.  Refused, returning NULL, if the sender's
- * term is older than ours.  Entries up to the leader's commit index are
+ * term is older than ours or the sender is not a member.  Entries up to the leader's commit index are
  * marked committed.  Returns the highest index this node holds afterwards.
  */
 Datum
@@ -1068,6 +1069,7 @@ pgbully_rpc_log_apply(PG_FUNCTION_ARGS)
     char       *data = text_to_cstring(PG_GETARG_TEXT_PP(2));
     int64       commit_index = PG_GETARG_INT64(3);
     int64       leader_term = PG_GETARG_INT64(4);
+    int32       sender_id = (PG_NARGS() > 5) ? PG_GETARG_INT32(5) : 0;
     int64       our_term;
     int64       now_at;
     int64       committed;
@@ -1078,6 +1080,15 @@ pgbully_rpc_log_apply(PG_FUNCTION_ARGS)
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                  errmsg("log index must be positive")));
+
+    if (pgbully_sender_refused(sender_id, "a log entry"))
+    {
+        LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+        PgbCtl->repl_received++;
+        PgbCtl->repl_rejected++;
+        LWLockRelease(PgbCtl->lock);
+        PG_RETURN_NULL();
+    }
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     our_term = PgbCtl->term;

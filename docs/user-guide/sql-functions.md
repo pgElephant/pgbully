@@ -127,19 +127,24 @@ and for debugging; applications should not call them. None is executable by
 |---|---|---|---|
 | `pgbully.rpc_ping` | `()` | `integer` | liveness probe; this node's id |
 | `pgbully.rpc_election` | `(from_id integer)` | `integer` | a lower node is holding an election; this node's id, which tells it to defer, or `NULL` if this node is not taking part |
-| `pgbully.rpc_coordinator` | `(leader_id integer, term bigint)` | `bigint` | a leader announces itself; this node's term afterwards |
-| `pgbully.rpc_heartbeat` | `(leader_id integer, term bigint, kv_version bigint DEFAULT 0, log_index bigint DEFAULT 0, member_term bigint DEFAULT 0, member_version bigint DEFAULT 0)` | `bigint` | the leader's heartbeat, carrying its key/value version, last log index and membership version; this node's term afterwards |
-| `pgbully.rpc_kv_stage` | `(key text, value text, deleted boolean, version bigint, term bigint)` | `bigint` | hold an uncommitted key/value write, invisible, until the leader commits or discards it; this node's term, or `NULL` if the row predates a reset here |
-| `pgbully.rpc_kv_discard` | `(key text, version bigint)` | `boolean` | the leader rolled back a held write; whether it was held here |
-| `pgbully.rpc_kv_apply` | `(key text, value text, deleted boolean, version bigint, term bigint)` | `bigint` | apply one committed key/value row; this node's store version |
+| `pgbully.rpc_coordinator` | `(leader_id integer, term bigint, member_term bigint DEFAULT 0, member_version bigint DEFAULT 0)` | `bigint` | a leader announces itself, with its membership version; this node's term afterwards, or a term above the sender's if the sender is not a member and this node's membership is newer than the sender's |
+| `pgbully.rpc_heartbeat` | `(leader_id integer, term bigint, kv_version bigint DEFAULT 0, log_index bigint DEFAULT 0, member_term bigint DEFAULT 0, member_version bigint DEFAULT 0)` | `bigint` | the leader's heartbeat, carrying its key/value version, last log index and membership version; this node's term afterwards, or a term above the sender's if the sender is not a member and this node's membership is newer than the sender's |
+| `pgbully.rpc_kv_stage` | `(key text, value text, deleted boolean, version bigint, term bigint, sender_id integer DEFAULT 0)` | `bigint` | hold an uncommitted key/value write, invisible, until the leader commits or discards it; this node's term, or `NULL` if the row predates a reset here or the sender is not a member |
+| `pgbully.rpc_kv_discard` | `(key text, version bigint, sender_id integer DEFAULT 0)` | `boolean` | the leader rolled back a held write; whether it was held here (`false` if the sender is not a member) |
+| `pgbully.rpc_kv_apply` | `(key text, value text, deleted boolean, version bigint, term bigint, sender_id integer DEFAULT 0)` | `bigint` | apply one committed key/value row, unless its term is older than ours or the sender is not a member; this node's store version |
 | `pgbully.rpc_kv_since` | `(from_version bigint)` | `setof (key text, value text, deleted boolean, version bigint)` | rows applied after `from_version`, for a peer catching up; a reset made since then comes first, as a row with an empty key |
-| `pgbully.rpc_log_apply` | `(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint)` | `bigint` | store one log entry and learn the leader's commit index; this node's last index, or `NULL` if refused as coming from an older term |
+| `pgbully.rpc_log_apply` | `(log_index bigint, term bigint, data text, commit_index bigint, leader_term bigint, sender_id integer DEFAULT 0)` | `bigint` | store one log entry and learn the leader's commit index; this node's last index, or `NULL` if refused as coming from an older term or from a sender that is not a member |
 | `pgbully.rpc_log_since` | `(from_index bigint)` | `setof (log_index bigint, term bigint, data text, committed boolean)` | entries after `from_index`, for a peer catching up or a new leader filling its log |
-| `pgbully.rpc_membership_apply` | `(sender_term bigint, member_term bigint, member_version bigint, node_ids integer[], conninfos text[])` | `boolean` | install a membership list from the leader; whether this node now holds exactly that list |
+| `pgbully.rpc_membership_apply` | `(sender_term bigint, member_term bigint, member_version bigint, node_ids integer[], conninfos text[], sender_id integer DEFAULT 0)` | `boolean` | install a membership list from the leader; whether this node now holds exactly that list (`false` if the sender is neither a member nor named in a newer list it sends) |
 | `pgbully.rpc_membership` | `()` | `setof (member_term bigint, member_version bigint, node_id integer, conninfo text)` | this node's membership, for a peer catching up |
 
+`sender_id` is the calling node's id. A node always passes it, by name; it
+falls back to leaving it out when the peer's catalog predates the argument,
+and `0`, the default, lets such an older caller through unchecked.
+
 The term returned by `rpc_coordinator()` and `rpc_heartbeat()` is how a
-leader learns that a newer leader exists and steps down. The leader sends a
+leader learns that a newer leader exists, or that it has been removed, and
+steps down. The leader sends a
 peer whose catalog has only the three-argument `rpc_heartbeat()` that form,
 and the membership arguments by name. What the handlers do with the versions
 they carry is explained in [replication](../concepts/replication.md) and in
@@ -191,15 +196,15 @@ GRANT USAGE ON SCHEMA pgbully TO repl;
 GRANT EXECUTE ON FUNCTION
     pgbully.rpc_ping(),
     pgbully.rpc_election(integer),
-    pgbully.rpc_coordinator(integer, bigint),
+    pgbully.rpc_coordinator(integer, bigint, bigint, bigint),
     pgbully.rpc_heartbeat(integer, bigint, bigint, bigint, bigint, bigint),
-    pgbully.rpc_kv_stage(text, text, boolean, bigint, bigint),
-    pgbully.rpc_kv_discard(text, bigint),
-    pgbully.rpc_kv_apply(text, text, boolean, bigint, bigint),
+    pgbully.rpc_kv_stage(text, text, boolean, bigint, bigint, integer),
+    pgbully.rpc_kv_discard(text, bigint, integer),
+    pgbully.rpc_kv_apply(text, text, boolean, bigint, bigint, integer),
     pgbully.rpc_kv_since(bigint),
-    pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint),
+    pgbully.rpc_log_apply(bigint, bigint, text, bigint, bigint, integer),
     pgbully.rpc_log_since(bigint),
-    pgbully.rpc_membership_apply(bigint, bigint, bigint, integer[], text[]),
+    pgbully.rpc_membership_apply(bigint, bigint, bigint, integer[], text[], integer),
     pgbully.rpc_membership()
 TO repl;
 

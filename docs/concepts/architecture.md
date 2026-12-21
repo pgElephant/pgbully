@@ -76,7 +76,7 @@ receiving node:
 |---|---|---|
 | ping | `rpc_ping()` | returns its id |
 | election | `rpc_election(from)` | if it outranks the sender and takes part, schedules its own election and returns its id |
-| coordinator | `rpc_coordinator(id, term)` | adopts the leader and term if the term is not older and the sender is a member |
+| coordinator | `rpc_coordinator(id, term, ...)` | adopts the leader and term if the term is not older and the sender is a member; tells a removed sender to step down |
 | heartbeat | `rpc_heartbeat(id, term, ...)` | refreshes the leader timer, records the leader's versions, and starts catch-up of the membership in either direction |
 
 The key/value, log and membership handlers are listed in

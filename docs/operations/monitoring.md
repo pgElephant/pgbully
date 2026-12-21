@@ -97,7 +97,7 @@ LOG:  pgbully: loaded 3 cluster node(s) from pgbully.nodes, this node is 3
 LOG:  pgbully: node 2 starting election
 LOG:  pgbully: node 3 won election, becoming leader (term 4)
 LOG:  pgbully: node 2 deferring to a higher-id peer
-LOG:  pgbully: node 5 stepping down; observed higher term 7
+LOG:  pgbully: node 5 stepping down; observed higher term 7 from node 6
 WARNING:  pgbully: node 4 is not listed in pgbully.nodes; worker is idle
 ```
 

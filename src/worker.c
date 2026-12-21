@@ -47,6 +47,7 @@ static void pgbully_main_loop(void);
 static void start_election(void);
 static void become_leader(void);
 static void send_heartbeats(void);
+static void step_down(int64 observed_term, const PgbPeer *from);
 static void update_peer_status(int32 node_id, bool reachable);
 
 /* -------------------------------------------------------------------------
@@ -218,6 +219,17 @@ pgbully_main_loop(void)
 
         if (PgbCtl->my_node_id <= 0 || !node_is_member(NULL))
         {
+            /*
+             * A node that is not a member leads nothing and follows no one:
+             * the members refuse it.  This is how a node removed while it was
+             * down stands down once it has picked up the list without it.
+             */
+            LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+            PgbCtl->state = PGB_FOLLOWER;
+            PgbCtl->leader_id = PGBULLY_NO_LEADER;
+            PgbCtl->election_requested = false;
+            LWLockRelease(PgbCtl->lock);
+
             if (!member_warned)
             {
                 pgb_log(WARNING,
@@ -377,7 +389,8 @@ start_election(void)
 }
 
 /*
- * Become leader: bump the term, then announce ourselves to every peer.
+ * Become leader: bump the term, then announce ourselves to every peer.  A
+ * peer that answers with a higher term did not accept us, so step down.
  */
 static void
 become_leader(void)
@@ -386,6 +399,10 @@ become_leader(void)
     int         npeers;
     int32       my_id;
     int64       term;
+    int64       member_term;
+    int64       member_version;
+    int64       observed_term = 0;
+    int         refused_by = -1;
     int         i;
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
@@ -397,6 +414,8 @@ become_leader(void)
     PgbCtl->elections_won++;
     my_id = PgbCtl->my_node_id;
     term = PgbCtl->term;
+    member_term = PgbCtl->member_term;
+    member_version = PgbCtl->member_version;
     npeers = PgbCtl->npeers;
     memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);
     LWLockRelease(PgbCtl->lock);
@@ -410,15 +429,25 @@ become_leader(void)
     for (i = 0; i < npeers; i++)
     {
         PgbRpcResult rc;
+        int64       peer_term = 0;
 
         if (!peers[i].in_use || peers[i].node_id == my_id)
             continue;
 
         CHECK_FOR_INTERRUPTS();
 
-        rc = pgbully_send_coordinator(&peers[i], my_id, term);
+        rc = pgbully_send_coordinator(&peers[i], my_id, term, member_term,
+                                      member_version, &peer_term);
         update_peer_status(peers[i].node_id, rc == PGB_RPC_OK);
+        if (rc == PGB_RPC_OK && peer_term > term && peer_term > observed_term)
+        {
+            observed_term = peer_term;
+            refused_by = i;
+        }
     }
+
+    if (refused_by >= 0)
+        step_down(observed_term, &peers[refused_by]);
 }
 
 /*
@@ -436,8 +465,8 @@ send_heartbeats(void)
     int64       log_index;
     int64       member_term;
     int64       member_version;
-    bool        step_down = false;
     int64       observed_term = 0;
+    int         refused_by = -1;
     int         sent = 0;
     int         i;
 
@@ -475,11 +504,10 @@ send_heartbeats(void)
         if (rc == PGB_RPC_OK)
         {
             sent++;
-            if (peer_term > term)
+            if (peer_term > term && peer_term > observed_term)
             {
-                step_down = true;
-                if (peer_term > observed_term)
-                    observed_term = peer_term;
+                observed_term = peer_term;
+                refused_by = i;
             }
         }
     }
@@ -491,23 +519,39 @@ send_heartbeats(void)
         LWLockRelease(PgbCtl->lock);
     }
 
-    if (step_down)
-    {
-        LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
-        /* Re-check we are still leader and the term is still stale. */
-        if (PgbCtl->state == PGB_LEADER && observed_term > PgbCtl->term)
-        {
-            PgbCtl->state = PGB_FOLLOWER;
-            PgbCtl->leader_id = PGBULLY_NO_LEADER;
-            pgbully_set_term(observed_term);
-            PgbCtl->last_heartbeat = GetCurrentTimestamp();
-        }
-        LWLockRelease(PgbCtl->lock);
+    if (refused_by >= 0)
+        step_down(observed_term, &peers[refused_by]);
+}
 
-        pgb_log(LOG,
-                (errmsg("pgbully: node %d stepping down; observed higher term "
-                        INT64_FORMAT, my_id, observed_term)));
+/*
+ * A peer answered a heartbeat or coordinator announcement with a term above
+ * ours: a newer leader exists, or this node is not a member of the peer's
+ * cluster.  Stop leading, then pull the peer's membership in case it is
+ * newer.  If that list leaves this node out, the main loop stands it down.
+ */
+static void
+step_down(int64 observed_term, const PgbPeer *from)
+{
+    int32       my_id;
+
+    LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    my_id = PgbCtl->my_node_id;
+    /* Re-check we are still leader and the term is still stale. */
+    if (PgbCtl->state == PGB_LEADER && observed_term > PgbCtl->term)
+    {
+        PgbCtl->state = PGB_FOLLOWER;
+        PgbCtl->leader_id = PGBULLY_NO_LEADER;
+        pgbully_set_term(observed_term);
+        PgbCtl->last_heartbeat = GetCurrentTimestamp();
     }
+    LWLockRelease(PgbCtl->lock);
+
+    pgb_log(LOG,
+            (errmsg("pgbully: node %d stepping down; observed higher term "
+                    INT64_FORMAT " from node %d",
+                    my_id, observed_term, from->node_id)));
+
+    (void) pgbully_membership_pull(from);
 }
 
 /*

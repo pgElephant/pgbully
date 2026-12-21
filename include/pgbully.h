@@ -328,7 +328,10 @@ typedef enum PgbRpcResult
 
 extern PgbRpcResult pgbully_send_election(const PgbPeer *peer);
 extern PgbRpcResult pgbully_send_coordinator(const PgbPeer *peer,
-                                             int32 leader_id, int64 term);
+                                             int32 leader_id, int64 term,
+                                             int64 member_term,
+                                             int64 member_version,
+                                             int64 *peer_term_out);
 extern PgbRpcResult pgbully_send_heartbeat(const PgbPeer *peer,
                                            int32 leader_id, int64 term,
                                            int64 kv_version, int64 log_index,
@@ -429,6 +432,8 @@ extern bool pgbully_membership_install(int64 member_term,
                                        int64 member_version,
                                        const PgbPeer *list, int n);
 extern bool pgbully_is_member(int32 node_id);   /* caller holds lock */
+extern bool pgbully_sender_refused(int32 sender_id, const char *what);
+extern bool pgbully_membership_pull(const PgbPeer *peer);
 extern int  pgbully_membership_propagate(int64 member_term,
                                          int64 member_version,
                                          const PgbPeer *old_list, int old_n,

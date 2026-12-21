@@ -19,7 +19,9 @@ CREATE FUNCTION pgbully.rpc_election(from_id integer)
     AS 'MODULE_PATHNAME', 'pgbully_rpc_election'
     LANGUAGE C STRICT;
 
-CREATE FUNCTION pgbully.rpc_coordinator(leader_id integer, term bigint)
+CREATE FUNCTION pgbully.rpc_coordinator(leader_id integer, term bigint,
+                                        member_term bigint DEFAULT 0,
+                                        member_version bigint DEFAULT 0)
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_rpc_coordinator'
     LANGUAGE C STRICT;
@@ -33,21 +35,28 @@ CREATE FUNCTION pgbully.rpc_heartbeat(leader_id integer, term bigint,
     AS 'MODULE_PATHNAME', 'pgbully_rpc_heartbeat'
     LANGUAGE C;
 
+-- sender_id, on this and the other data and membership handlers, is the
+-- calling node's id.  A sender that is not a member is refused.  0 means the
+-- caller is too old to say, and is let through.
 CREATE FUNCTION pgbully.rpc_kv_apply(key text, value text, deleted boolean,
-                                     version bigint, term bigint)
+                                     version bigint, term bigint,
+                                     sender_id integer DEFAULT 0)
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_apply'
     LANGUAGE C;
 
 -- Hold an uncommitted write, invisible, until the leader commits or discards
--- it.  Returns this node's term, or NULL if the row predates a reset here.
+-- it.  Returns this node's term, or NULL if the row predates a reset here or
+-- the sender is not a member.
 CREATE FUNCTION pgbully.rpc_kv_stage(key text, value text, deleted boolean,
-                                     version bigint, term bigint)
+                                     version bigint, term bigint,
+                                     sender_id integer DEFAULT 0)
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_stage'
     LANGUAGE C;
 
-CREATE FUNCTION pgbully.rpc_kv_discard(key text, version bigint)
+CREATE FUNCTION pgbully.rpc_kv_discard(key text, version bigint,
+                                       sender_id integer DEFAULT 0)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_rpc_kv_discard'
     LANGUAGE C STRICT;
@@ -62,7 +71,8 @@ CREATE FUNCTION pgbully.rpc_kv_since(from_version bigint,
     LANGUAGE C STRICT;
 
 CREATE FUNCTION pgbully.rpc_log_apply(log_index bigint, term bigint, data text,
-                                      commit_index bigint, leader_term bigint)
+                                      commit_index bigint, leader_term bigint,
+                                      sender_id integer DEFAULT 0)
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_rpc_log_apply'
     LANGUAGE C STRICT;
@@ -87,7 +97,8 @@ CREATE FUNCTION pgbully.rpc_membership_apply(sender_term bigint,
                                              member_term bigint,
                                              member_version bigint,
                                              node_ids integer[],
-                                             conninfos text[])
+                                             conninfos text[],
+                                             sender_id integer DEFAULT 0)
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_rpc_membership_apply'
     LANGUAGE C STRICT;
@@ -838,7 +849,8 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA pgbully FROM PUBLIC;
 
 -- Membership propagation handlers: never granted.
 REVOKE ALL ON FUNCTION pgbully.rpc_membership_apply(bigint, bigint, bigint,
-                                                    integer[], text[]) FROM PUBLIC;
+                                                    integer[], text[],
+                                                    integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION pgbully.rpc_membership() FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION pgbully.node_id() TO PUBLIC;

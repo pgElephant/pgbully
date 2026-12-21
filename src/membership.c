@@ -110,6 +110,36 @@ pgbully_is_member(int32 node_id)
     return false;
 }
 
+/*
+ * Should a data or membership call from sender_id be refused?
+ *
+ * A node removed while it was down comes back holding the old membership,
+ * which still names it, and may elect itself.  Its calls carry a term at
+ * least as new as ours, so the term alone does not stop them; the sender has
+ * to be a member.  0 means the sender's catalog is too old to say who it
+ * is, and the call is let through as before.  what names the call, for the
+ * log.
+ */
+bool
+pgbully_sender_refused(int32 sender_id, const char *what)
+{
+    bool        refused;
+
+    if (sender_id <= 0)
+        return false;
+
+    LWLockAcquire(PgbCtl->lock, LW_SHARED);
+    refused = (sender_id != PgbCtl->my_node_id &&
+               !pgbully_is_member(sender_id));
+    LWLockRelease(PgbCtl->lock);
+
+    if (refused)
+        pgb_log(LOG,
+                (errmsg("pgbully: refusing %s from node %d, which is not a "
+                        "member", what, sender_id)));
+    return refused;
+}
+
 /* Copy the in-use members out of shared memory.  Caller holds the lock. */
 static int
 copy_members(PgbPeer *out)
@@ -416,6 +446,17 @@ pull_from(const PgbPeer *peer)
 }
 
 /*
+ * Pull a list newer than ours from peer, if it has one.  The worker calls
+ * this when a peer refuses to follow it: if the peer's newer list leaves
+ * this node out, the worker then stands down.
+ */
+bool
+pgbully_membership_pull(const PgbPeer *peer)
+{
+    return pull_from(peer);
+}
+
+/*
  * Before the leader builds a membership change: take the newest list any
  * reachable member holds.  A node elected after missing the last change
  * would otherwise build on its old list, and the change -- carrying the new,
@@ -524,11 +565,16 @@ pgbully_membership_on_heartbeat(int32 leader_id, int64 l_term, int64 l_version)
 
 /*
  * rpc_membership_apply(sender_term, member_term, member_version,
- *                      node_ids integer[], conninfos text[]) -> boolean
+ *                      node_ids integer[], conninfos text[],
+ *                      sender_id) -> boolean
  *
  * Install the list if it is newer than ours and the sender is not a deposed
  * leader.  Returns true if this node now holds exactly that list, which is
  * what the leader counts towards its majority.
+ *
+ * The sender must be a member, or be named in the newer list it sends: a
+ * leader added while this node was down is not in our list yet.  A node that
+ * was removed is in neither.
  */
 Datum
 pgbully_rpc_membership_apply(PG_FUNCTION_ARGS)
@@ -538,6 +584,7 @@ pgbully_rpc_membership_apply(PG_FUNCTION_ARGS)
     int64       version = PG_GETARG_INT64(2);
     ArrayType  *ids_arr = PG_GETARG_ARRAYTYPE_P(3);
     ArrayType  *conn_arr = PG_GETARG_ARRAYTYPE_P(4);
+    int32       sender_id = (PG_NARGS() > 5) ? PG_GETARG_INT32(5) : 0;
     Datum      *ids;
     bool       *ids_null;
     Datum      *conns;
@@ -597,6 +644,26 @@ pgbully_rpc_membership_apply(PG_FUNCTION_ARGS)
     }
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
+    if (sender_id > 0 && sender_id != PgbCtl->my_node_id &&
+        !pgbully_is_member(sender_id))
+    {
+        bool        named = false;
+
+        if (pgbully_membership_newer(term, version, PgbCtl->member_term,
+                                     PgbCtl->member_version))
+        {
+            for (i = 0; i < nids; i++)
+                named = named || list[i].node_id == sender_id;
+        }
+        if (!named)
+        {
+            LWLockRelease(PgbCtl->lock);
+            pgb_log(LOG,
+                    (errmsg("pgbully: refusing membership from node %d, "
+                            "which is not a member", sender_id)));
+            PG_RETURN_BOOL(false);
+        }
+    }
     if (sender_term >= PgbCtl->term)
     {
         if (pgbully_membership_newer(term, version, PgbCtl->member_term,

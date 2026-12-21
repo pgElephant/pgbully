@@ -43,6 +43,14 @@ typedef struct PgbConn
      * new connection, so an upgraded peer is picked up after a reconnect.
      */
     bool        legacy_heartbeat;
+
+    /*
+     * Likewise for the sender_id argument of the data and membership
+     * handlers and the membership arguments of rpc_coordinator(), which came
+     * together: the peer's catalog predates them, so calls to it leave them
+     * out.
+     */
+    bool        legacy_sender;
     bool        busy;           /* a staged write's answer is still owed */
 } PgbConn;
 
@@ -83,6 +91,7 @@ cache_slot(int32 node_id)
     conn_cache[conn_cache_n].node_id = node_id;
     conn_cache[conn_cache_n].conn = NULL;
     conn_cache[conn_cache_n].legacy_heartbeat = false;
+    conn_cache[conn_cache_n].legacy_sender = false;
     conn_cache[conn_cache_n].busy = false;
     return &conn_cache[conn_cache_n++];
 }
@@ -172,6 +181,7 @@ get_conn(const PgbPeer *peer)
 
         slot->conn = PQconnectdbParams(keywords, values, 1);
         slot->legacy_heartbeat = false;
+        slot->legacy_sender = false;
     }
 
     if (PQstatus(slot->conn) != CONNECTION_OK)
@@ -265,6 +275,49 @@ call_scalar(const PgbPeer *peer, const char *sql,
                              result_buf, result_buflen, NULL);
 }
 
+/*
+ * Call a data or membership handler, telling it who is calling.
+ *
+ * The handler refuses a sender that is not a member of its cluster, so it
+ * has to know the sender's id.  sql ends with "sender_id => $N", N being
+ * nparams + 1; params has room for that one more parameter, which is filled
+ * in here.  The argument is passed by name.  A peer whose catalog predates it
+ * answers with undefined_function, and is called with legacy_sql instead,
+ * which leaves it out -- the same fallback the heartbeat uses, so that a
+ * rolling upgrade does not count the peer unreachable.
+ */
+static PgbRpcResult
+call_with_sender(const PgbPeer *peer, const char *sql, const char *legacy_sql,
+                 int nparams, const char **params,
+                 char *result_buf, size_t result_buflen)
+{
+    char        sender[16];
+    char        sqlstate[6];
+    PgbConn    *slot = cache_slot(peer->node_id);
+    PgbRpcResult rc = PGB_RPC_UNREACHABLE;
+    bool        legacy;
+
+    snprintf(sender, sizeof(sender), "%d", PgbCtl->my_node_id);
+    params[nparams] = sender;
+
+    legacy = (slot != NULL && slot->legacy_sender);
+    if (!legacy)
+    {
+        rc = call_scalar_state(peer, sql, nparams + 1, params,
+                               result_buf, result_buflen, sqlstate);
+        legacy = (rc != PGB_RPC_OK && strcmp(sqlstate, "42883") == 0);
+    }
+    if (legacy)
+    {
+        rc = call_scalar(peer, legacy_sql, nparams, params,
+                         result_buf, result_buflen);
+        /* Set only now, on the connection that answered; see the heartbeat. */
+        if (rc == PGB_RPC_OK && slot != NULL)
+            slot->legacy_sender = true;
+    }
+    return rc;
+}
+
 PgbRpcResult
 pgbully_send_ping(const PgbPeer *peer, int32 *peer_id_out)
 {
@@ -301,20 +354,58 @@ pgbully_send_election(const PgbPeer *peer)
     return rc;
 }
 
+/*
+ * *peer_term_out gets the term the peer answers with.  One above ours means
+ * the peer did not accept us: it holds a newer term, or a newer membership
+ * that leaves us out.
+ *
+ * The membership term and version go by name, with the same fallback for an
+ * older catalog as the heartbeat's.
+ */
 PgbRpcResult
-pgbully_send_coordinator(const PgbPeer *peer, int32 leader_id, int64 term)
+pgbully_send_coordinator(const PgbPeer *peer, int32 leader_id, int64 term,
+                         int64 member_term, int64 member_version,
+                         int64 *peer_term_out)
 {
     char        a[16];
     char        b[24];
-    const char *params[2];
+    char        c[24];
+    char        d[24];
+    char        buf[24];
+    char        sqlstate[6];
+    const char *params[4];
+    PgbConn    *slot = cache_slot(peer->node_id);
+    PgbRpcResult rc = PGB_RPC_UNREACHABLE;
+    bool        legacy;
 
     snprintf(a, sizeof(a), "%d", leader_id);
     snprintf(b, sizeof(b), INT64_FORMAT, term);
+    snprintf(c, sizeof(c), INT64_FORMAT, member_term);
+    snprintf(d, sizeof(d), INT64_FORMAT, member_version);
     params[0] = a;
     params[1] = b;
+    params[2] = c;
+    params[3] = d;
 
-    return call_scalar(peer, "SELECT pgbully.rpc_coordinator($1, $2)",
-                       2, params, NULL, 0);
+    legacy = (slot != NULL && slot->legacy_sender);
+    if (!legacy)
+    {
+        rc = call_scalar_state(peer,
+                               "SELECT pgbully.rpc_coordinator($1, $2,"
+                               " member_term => $3, member_version => $4)",
+                               4, params, buf, sizeof(buf), sqlstate);
+        legacy = (rc != PGB_RPC_OK && strcmp(sqlstate, "42883") == 0);
+    }
+    if (legacy)
+    {
+        rc = call_scalar(peer, "SELECT pgbully.rpc_coordinator($1, $2)",
+                         2, params, buf, sizeof(buf));
+        if (rc == PGB_RPC_OK && slot != NULL)
+            slot->legacy_sender = true;
+    }
+    if (rc == PGB_RPC_OK && peer_term_out)
+        *peer_term_out = (int64) strtoll(buf, NULL, 10);
+    return rc;
 }
 
 PgbRpcResult
@@ -404,7 +495,7 @@ pgbully_send_kv_apply(const PgbPeer *peer, const char *key, const char *value,
 {
     char        v[24];
     char        t[24];
-    const char *params[5];
+    const char *params[6];
 
     snprintf(v, sizeof(v), INT64_FORMAT, version);
     snprintf(t, sizeof(t), INT64_FORMAT, term);
@@ -415,9 +506,11 @@ pgbully_send_kv_apply(const PgbPeer *peer, const char *key, const char *value,
     params[3] = v;
     params[4] = t;
 
-    return call_scalar(peer,
-                       "SELECT pgbully.rpc_kv_apply($1, $2, $3, $4, $5)",
-                       5, params, NULL, 0);
+    return call_with_sender(peer,
+                            "SELECT pgbully.rpc_kv_apply($1, $2, $3, $4, $5,"
+                            " sender_id => $6)",
+                            "SELECT pgbully.rpc_kv_apply($1, $2, $3, $4, $5)",
+                            5, params, NULL, 0);
 }
 
 /*
@@ -486,7 +579,7 @@ pgbully_send_log_apply(const PgbPeer *peer, int64 log_index, int64 entry_term,
     char        c[24];
     char        l[24];
     char        buf[24];
-    const char *params[5];
+    const char *params[6];
     PgbRpcResult rc;
 
     snprintf(i, sizeof(i), INT64_FORMAT, log_index);
@@ -500,9 +593,11 @@ pgbully_send_log_apply(const PgbPeer *peer, int64 log_index, int64 entry_term,
     params[3] = c;
     params[4] = l;
 
-    rc = call_scalar(peer,
-                     "SELECT pgbully.rpc_log_apply($1, $2, $3, $4, $5)",
-                     5, params, buf, sizeof(buf));
+    rc = call_with_sender(peer,
+                          "SELECT pgbully.rpc_log_apply($1, $2, $3, $4, $5,"
+                          " sender_id => $6)",
+                          "SELECT pgbully.rpc_log_apply($1, $2, $3, $4, $5)",
+                          5, params, buf, sizeof(buf));
     if (rc == PGB_RPC_OK && buf[0] == '\0')
         return PGB_RPC_DECLINED;
     return rc;
@@ -601,17 +696,20 @@ pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
     StageCall   calls[PGBULLY_MAX_NODES];
     char        v[24];
     char        t[24];
-    const char *params[5];
+    char        sender[16];
+    const char *params[6];
     int         nheld = 0;
     int         i;
 
     snprintf(v, sizeof(v), INT64_FORMAT, version);
     snprintf(t, sizeof(t), INT64_FORMAT, term);
+    snprintf(sender, sizeof(sender), "%d", PgbCtl->my_node_id);
     params[0] = key;
     params[1] = value;
     params[2] = deleted ? "t" : "f";
     params[3] = v;
     params[4] = t;
+    params[5] = sender;
 
     *higher_term = 0;
     memset(calls, 0, sizeof(calls));
@@ -648,10 +746,17 @@ pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
 
                 conn = get_conn(&peers[i]);
                 c->slot = cache_slot(peers[i].node_id);
+
+                /* sender_id by name, as in call_with_sender() */
                 if (conn != NULL &&
-                    PQsendQueryParams(conn,
-                                      "SELECT pgbully.rpc_kv_stage($1, $2, $3, $4, $5)",
-                                      5, NULL, params, NULL, NULL, 0))
+                    (c->slot->legacy_sender ?
+                     PQsendQueryParams(conn,
+                                       "SELECT pgbully.rpc_kv_stage($1, $2, $3, $4, $5)",
+                                       5, NULL, params, NULL, NULL, 0) :
+                     PQsendQueryParams(conn,
+                                       "SELECT pgbully.rpc_kv_stage($1, $2, $3, $4, $5,"
+                                       " sender_id => $6)",
+                                       6, NULL, params, NULL, NULL, 0)))
                 {
                     c->inflight = true;
                     c->slot->busy = true;
@@ -739,7 +844,15 @@ pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
                         }
                     }
                     else
+                    {
+                        const char *state = PQresultErrorField(res,
+                                                               PG_DIAG_SQLSTATE);
+
+                        /* An older catalog: retry without sender_id. */
+                        if (state != NULL && strcmp(state, "42883") == 0)
+                            c->slot->legacy_sender = true;
                         failed = true;
+                    }
                     PQclear(res);
                 }
 
@@ -844,7 +957,7 @@ pgbully_send_kv_apply_batch(const PgbPeer *peer, int n,
                             const int64 *terms)
 {
     StringInfoData k, v, d, ver, t;
-    const char *params[5];
+    const char *params[6];
     PgbRpcResult rc;
     int         i;
 
@@ -880,11 +993,15 @@ pgbully_send_kv_apply_batch(const PgbPeer *peer, int n,
     params[3] = ver.data;
     params[4] = t.data;
 
-    rc = call_scalar(peer,
-                     "SELECT count(pgbully.rpc_kv_apply(u.k, u.v, u.d, u.ver, u.t))"
-                     " FROM unnest($1::text[], $2::text[], $3::boolean[],"
-                     "             $4::bigint[], $5::bigint[]) AS u(k, v, d, ver, t)",
-                     5, params, NULL, 0);
+    rc = call_with_sender(peer,
+                          "SELECT count(pgbully.rpc_kv_apply(u.k, u.v, u.d, u.ver, u.t,"
+                          "                                  sender_id => $6))"
+                          " FROM unnest($1::text[], $2::text[], $3::boolean[],"
+                          "             $4::bigint[], $5::bigint[]) AS u(k, v, d, ver, t)",
+                          "SELECT count(pgbully.rpc_kv_apply(u.k, u.v, u.d, u.ver, u.t))"
+                          " FROM unnest($1::text[], $2::text[], $3::boolean[],"
+                          "             $4::bigint[], $5::bigint[]) AS u(k, v, d, ver, t)",
+                          5, params, NULL, 0);
 
     pfree(k.data);
     pfree(v.data);
@@ -901,7 +1018,7 @@ pgbully_send_kv_discard_batch(const PgbPeer *peer, int n,
                               const int64 *versions)
 {
     StringInfoData k, ver;
-    const char *params[2];
+    const char *params[3];
     PgbRpcResult rc;
     int         i;
 
@@ -920,10 +1037,13 @@ pgbully_send_kv_discard_batch(const PgbPeer *peer, int n,
     params[0] = k.data;
     params[1] = ver.data;
 
-    rc = call_scalar(peer,
-                     "SELECT count(pgbully.rpc_kv_discard(u.k, u.ver))"
-                     " FROM unnest($1::text[], $2::bigint[]) AS u(k, ver)",
-                     2, params, NULL, 0);
+    rc = call_with_sender(peer,
+                          "SELECT count(pgbully.rpc_kv_discard(u.k, u.ver,"
+                          "                                    sender_id => $3))"
+                          " FROM unnest($1::text[], $2::bigint[]) AS u(k, ver)",
+                          "SELECT count(pgbully.rpc_kv_discard(u.k, u.ver))"
+                          " FROM unnest($1::text[], $2::bigint[]) AS u(k, ver)",
+                          2, params, NULL, 0);
 
     pfree(k.data);
     pfree(ver.data);
@@ -962,7 +1082,7 @@ pgbully_send_membership(const PgbPeer *peer, int64 sender_term,
     char        mt[24];
     char        mv[24];
     char        buf[8];
-    const char *params[5];
+    const char *params[6];
     PgbRpcResult rc;
     int         i;
 
@@ -994,10 +1114,12 @@ pgbully_send_membership(const PgbPeer *peer, int64 sender_term,
     params[3] = ids.data;
     params[4] = conns.data;
 
-    rc = call_scalar(peer,
-                     "SELECT pgbully.rpc_membership_apply($1, $2, $3,"
-                     " $4::integer[], $5::text[])",
-                     5, params, buf, sizeof(buf));
+    rc = call_with_sender(peer,
+                          "SELECT pgbully.rpc_membership_apply($1, $2, $3,"
+                          " $4::integer[], $5::text[], sender_id => $6)",
+                          "SELECT pgbully.rpc_membership_apply($1, $2, $3,"
+                          " $4::integer[], $5::text[])",
+                          5, params, buf, sizeof(buf));
     if (rc == PGB_RPC_OK)
         *accepted = (buf[0] == 't');
 

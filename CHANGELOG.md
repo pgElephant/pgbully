@@ -66,6 +66,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `kv_delete_local()` raise the high-water mark, the highest version of the
   rows they remove; a follower's contiguous mark is persisted only when no
   other transaction holds the row (#40).
+- A node removed while it was down can no longer come back as a second
+  leader whose writes are applied.  `rpc_kv_apply()`, `rpc_kv_stage()`,
+  `rpc_kv_discard()`, `rpc_log_apply()` and `rpc_membership_apply()` take
+  the sender's id in a new `sender_id` argument and refuse a sender that is
+  not a member.  `rpc_coordinator()` carries the sender's membership term
+  and version, like `rpc_heartbeat()`, and a heartbeat or coordinator
+  message from a non-member whose membership is older than the receiver's
+  is answered with a higher term, so the sender steps down, pulls the newer
+  membership and goes idle.  The worker drops leadership whenever this node
+  is not a member (#34).
 - A new leader takes the newest membership list any reachable member holds
   before it builds a change, so a change it missed is no longer undone
   (#33).

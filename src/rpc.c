@@ -91,6 +91,29 @@ mark_peer_seen(int32 node_id)
     }
 }
 
+/*
+ * The answer to a heartbeat or coordinator announcement from a node that is
+ * not a member.  Caller holds PgbCtl->lock.
+ *
+ * If our membership is newer than the sender's, the sender has been removed
+ * -- typically while it was down, so it still holds the old list, which
+ * names it, and may have elected itself.  Answer with a term above the
+ * sender's: a sender steps down when a peer answers with a higher term than
+ * its own, and it then pulls our list and finds itself gone.  The term is
+ * only an answer; ours does not change.
+ *
+ * Otherwise the sender is not one of ours at all -- a node started with a
+ * configuration of its own, not yet added -- and is merely ignored.
+ */
+static int64
+refusal_term(int64 sender_term, int64 sender_mterm, int64 sender_mversion)
+{
+    if (pgbully_membership_newer(PgbCtl->member_term, PgbCtl->member_version,
+                                 sender_mterm, sender_mversion))
+        return Max(PgbCtl->term, sender_term + 1);
+    return PgbCtl->term;
+}
+
 /* -------------------------------------------------------------------------
  * Inbound RPC handlers
  * ------------------------------------------------------------------------- */
@@ -171,13 +194,18 @@ pgbully_rpc_election(PG_FUNCTION_ARGS)
  * rpc_coordinator(leader, term) -> our (possibly updated) term.
  *
  * The authoritative "I won" announcement.  Accept it if its term is at least
- * ours, recording the new leader and becoming a follower.
+ * ours, recording the new leader and becoming a follower.  A sender that is
+ * not a member is never followed; see refusal_term() for the answer it gets.
+ * The sender's membership term and version are absent when its catalog is
+ * older, and count as (0, 0).
  */
 Datum
 pgbully_rpc_coordinator(PG_FUNCTION_ARGS)
 {
     int32       leader = PG_GETARG_INT32(0);
     int64       term = PG_GETARG_INT64(1);
+    int64       mterm = (PG_NARGS() > 2) ? PG_GETARG_INT64(2) : 0;
+    int64       mversion = (PG_NARGS() > 3) ? PG_GETARG_INT64(3) : 0;
     int64       cur;
 
     require_shmem();
@@ -189,8 +217,14 @@ pgbully_rpc_coordinator(PG_FUNCTION_ARGS)
      * A node that is not a member -- one removed while it was down, still
      * holding the old list -- must not take over the cluster.
      */
-    if (term >= PgbCtl->term && leader != PgbCtl->my_node_id &&
-        pgbully_is_member(leader))
+    if (leader != PgbCtl->my_node_id && !pgbully_is_member(leader))
+    {
+        cur = refusal_term(term, mterm, mversion);
+        LWLockRelease(PgbCtl->lock);
+        PG_RETURN_INT64(cur);
+    }
+
+    if (term >= PgbCtl->term && leader != PgbCtl->my_node_id)
     {
         if (term > PgbCtl->term)
             pgbully_set_term(term);
@@ -219,7 +253,7 @@ pgbully_rpc_coordinator(PG_FUNCTION_ARGS)
  * Periodic liveness from the current leader.  If the sender's term is newer,
  * follow it; if it equals ours and we are not ourselves leader, refresh the
  * timer.  The returned term lets the sender notice if WE hold a higher term
- * and must step down.
+ * and must step down, or that it was removed and must step down anyway.
  */
 Datum
 pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
@@ -250,14 +284,15 @@ pgbully_rpc_heartbeat(PG_FUNCTION_ARGS)
      * Ignore a sender that is not a member, unless its membership is newer
      * than ours: then it is a member just added that we have not heard about
      * yet, and following it lets us pull the list that names it.  A node
-     * removed while it was down holds an older list and is ignored.
+     * removed while it was down holds an older list and is told to step
+     * down; see refusal_term().
      */
     if (leader != PgbCtl->my_node_id && !pgbully_is_member(leader) &&
         !pgbully_membership_newer(leader_mterm, leader_mversion,
                                   PgbCtl->member_term,
                                   PgbCtl->member_version))
     {
-        cur = PgbCtl->term;
+        cur = refusal_term(term, leader_mterm, leader_mversion);
         LWLockRelease(PgbCtl->lock);
         PG_RETURN_INT64(cur);
     }

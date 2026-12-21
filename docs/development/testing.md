@@ -26,6 +26,7 @@ failed run are in `tmp_check/log/`.
 | `t/004_membership.pl` | Leader-owned membership on four nodes: a non-member cannot take over, changes refused on a follower, a change reaching every member, a member that was down catching up, the list surviving restarts and reloads, a removed node staying out, a change short of a majority still spreading, and a new leader building on the newest list |
 | `t/005_log.pl` | The replicated log on three nodes: leader-only appends reaching every follower committed, appends surviving the caller's rollback, catch-up after a lost push or a restart, the applied index surviving a restart, an entry without a majority stored but not committed, and a new leader taking the entries it lacks |
 | `t/006_initial_cluster.pl` | `pgbully.name` and `pgbully.initial_cluster` with ids by position, a fourth node joining with `initial_cluster_state = 'existing'` and syncing once added, `pgbully.data_dir` relative and absolute, `pgbully.log_level`, and invalid settings refused |
+| `t/010_removed_node.pl` | A node removed while it was down coming back: it is told to step down, learns it is out and goes idle, never leads again, and its key/value writes are not applied; the data and membership handlers refusing a sender that is not a member, and heartbeat and coordinator messages from one answered with a higher term |
 
 Several suites make an RPC fail deterministically by renaming the handler
 on one node with `ALTER FUNCTION ... RENAME TO` for a moment, rather than

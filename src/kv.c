@@ -2059,7 +2059,8 @@ pgbully_kv_sync(PG_FUNCTION_ARGS)
  * call, so the sender can see whether it was taken.
  *
  * A row from a stale term is refused: a deposed leader must not be able to
- * write through a node that has already moved on.
+ * write through a node that has already moved on.  So is a row from a sender
+ * that is not a member, whatever its term.
  */
 Datum
 pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
@@ -2071,6 +2072,8 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
     int64       term;
     int64       our_term;
     int64       now_at;
+    int32       sender_id = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 0;
+    bool        refused;
 
     require_shmem();
 
@@ -2089,15 +2092,16 @@ pgbully_rpc_kv_apply(PG_FUNCTION_ARGS)
     deleted = PG_GETARG_BOOL(2);
     version = PG_GETARG_INT64(3);
     term = PG_GETARG_INT64(4);
+    refused = pgbully_sender_refused(sender_id, "a key/value row");
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
     our_term = PgbCtl->term;
     PgbCtl->repl_received++;
-    if (term < our_term)
+    if (refused || term < our_term)
         PgbCtl->repl_rejected++;
     LWLockRelease(PgbCtl->lock);
 
-    if (term < our_term)
+    if (refused || term < our_term)
     {
         ereport(DEBUG1,
                 (errmsg("pgbully: ignoring key \"%s\" from term "
@@ -2231,7 +2235,8 @@ pgbully_rpc_kv_since(PG_FUNCTION_ARGS)
  *
  * Returns this node's term.  A term above the sender's means the row was
  * refused: the sender is no longer the leader.  NULL means the row was
- * refused for predating a reset this node has applied.
+ * refused for predating a reset this node has applied, or because the sender
+ * is not a member.
  */
 Datum
 pgbully_rpc_kv_stage(PG_FUNCTION_ARGS)
@@ -2254,6 +2259,10 @@ pgbully_rpc_kv_stage(PG_FUNCTION_ARGS)
     key = text_to_cstring(PG_GETARG_TEXT_PP(0));
     version = PG_GETARG_INT64(3);
     term = PG_GETARG_INT64(4);
+
+    if (PG_NARGS() > 5 && !PG_ARGISNULL(5) &&
+        pgbully_sender_refused(PG_GETARG_INT32(5), "a staged key/value row"))
+        PG_RETURN_NULL();
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     our_term = PgbCtl->term;
@@ -2302,9 +2311,10 @@ pgbully_rpc_kv_stage(PG_FUNCTION_ARGS)
 }
 
 /*
- * rpc_kv_discard(key, version) -> boolean
+ * rpc_kv_discard(key, version, sender_id) -> boolean
  *
  * The leader rolled back a write this node was holding.  True if it was here.
+ * A sender that is not a member is refused.
  */
 Datum
 pgbully_rpc_kv_discard(PG_FUNCTION_ARGS)
@@ -2314,6 +2324,10 @@ pgbully_rpc_kv_discard(PG_FUNCTION_ARGS)
     bool        found;
 
     require_shmem();
+
+    if (PG_NARGS() > 2 &&
+        pgbully_sender_refused(PG_GETARG_INT32(2), "a discard"))
+        PG_RETURN_BOOL(false);
 
     values[0] = PG_GETARG_DATUM(0);
     values[1] = PG_GETARG_DATUM(1);

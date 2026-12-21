@@ -217,7 +217,7 @@ all_agree([0, 1, 2, 3], 'final', 1, 3, 4);
 # Node 3 is down while node 1 is removed, then comes back to lead once node
 # 4 stops.  Pushes to node 3 stay blocked, so only its own catch-up before
 # the change can tell it node 1 is gone.
-my $apply_sig = 'pgbully.rpc_membership_apply(bigint, bigint, bigint, integer[], text[])';
+my $apply_sig = 'pgbully.rpc_membership_apply(bigint, bigint, bigint, integer[], text[], integer)';
 $n3->safe_psql('postgres', "ALTER FUNCTION $apply_sig RENAME TO rpc_membership_apply_off");
 $n3->stop;
 $n4->psql('postgres', 'SELECT pgbully.remove_node(1)');
@@ -233,7 +233,7 @@ is($n3->safe_psql('postgres', $nodes_sql),
     expected_nodes(3, 4) . ",8\@127.0.0.1:$spare",
     'its change keeps the removal it missed');
 $n3->safe_psql('postgres',
-    'ALTER FUNCTION pgbully.rpc_membership_apply_off(bigint, bigint, bigint, integer[], text[])'
+    'ALTER FUNCTION pgbully.rpc_membership_apply_off(bigint, bigint, bigint, integer[], text[], integer)'
   . ' RENAME TO rpc_membership_apply');
 
 $_->stop for @nodes;

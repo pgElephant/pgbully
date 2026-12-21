@@ -136,7 +136,7 @@ is(count_on($n2, 'b'), $rows + 1, 'and the reachable peer got every row');
 # ---------------------------------------------------------------------------
 # 3. Rows a failed push did not deliver are pulled by catch-up
 # ---------------------------------------------------------------------------
-my $row_args = 'text, text, boolean, bigint, bigint';
+my $row_args = 'text, text, boolean, bigint, bigint, integer';
 $n2->safe_psql('postgres',
     "ALTER FUNCTION pgbully.rpc_kv_apply($row_args) RENAME TO rpc_kv_apply_off");
 $n3->safe_psql('postgres',

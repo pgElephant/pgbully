@@ -48,9 +48,11 @@ pgBully's election is timeout-based, not a quorum consensus protocol.
 ## Known limits
 
 - **A node removed while it was down** still holds the old membership when it
-  returns. The members ignore it, but it may report itself as leader of its
-  old list. Set `pgbully.enabled = off` on it, or delete its
-  `pgbully.members`, before starting it again. See
+  returns, and may elect itself before it learns otherwise. The members
+  refuse it and tell it to step down, and it goes idle once it has their
+  newer list; until then it may briefly report itself as leader. Set
+  `pgbully.enabled = off` on it, or delete its `pgbully.members`, before
+  starting it again to avoid even that. See
   [cluster operations](../user-guide/cluster-operations.md#adding-and-removing-nodes).
 - **The leader cannot remove itself.** Drain it first, then remove it on the
   new leader.

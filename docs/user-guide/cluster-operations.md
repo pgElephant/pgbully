@@ -50,11 +50,15 @@ Things to know:
   [below](#draining-a-node)), then remove it on the new leader.
 - **Remove a node while it is reachable**, so that it receives the new list,
   learns it is out, and goes idle. A node removed while it was down still
-  believes in its old list when it returns. The members ignore it (they
-  ignore coordinator messages from non-members, and heartbeats from
-  non-members unless they carry a newer list), but it may report itself as
-  leader of its old cluster. Before starting such a node again, set
-  `pgbully.enabled = off` on it or delete its `pgbully.members`.
+  believes in its old list when it returns, and may elect itself. The
+  members do not follow it: their membership is newer than its own, so they
+  answer its coordinator and heartbeat messages with a higher term, which
+  makes it step down, and they refuse its
+  key/value, log and membership calls. On stepping down it pulls the
+  member's newer list, finds itself gone, and goes idle. It may report itself
+  as leader for the moment that takes. To keep it out of the cluster
+  entirely, set `pgbully.enabled = off` on it or delete its
+  `pgbully.members` before starting it again.
 
 The functions' full reference is in the
 [cluster-manager API](cluster-api.md#cluster-lifecycle).

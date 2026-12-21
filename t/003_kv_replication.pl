@@ -52,7 +52,7 @@ sub rpc_resume
         "ALTER FUNCTION pgbully.${fn}_off($args) RENAME TO $fn");
 }
 
-my $row_args = 'text, text, boolean, bigint, bigint';
+my $row_args = 'text, text, boolean, bigint, bigint, integer';
 
 # Make every push to $node fail until push_resume().
 sub push_block  { rpc_block($_[0], 'rpc_kv_apply', $row_args); }
@@ -407,10 +407,13 @@ is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('nomaj')"),
 rpc_resume($n1, 'rpc_kv_stage', $row_args);
 
 # A peer at a newer term rejects the write: kv_put() returns false and
-# nothing is written.  A stand-in for rpc_kv_stage() plays that peer.
+# nothing is written.  A stand-in for rpc_kv_stage() plays that peer.  It
+# has no sender_id argument, as in an older catalog, so the leader also has
+# to fall back to calling it without one.
+my $old_row_args = 'text, text, boolean, bigint, bigint';
 rpc_block($n1, 'rpc_kv_stage', $row_args);
 $n1->safe_psql('postgres', qq{
-    CREATE FUNCTION pgbully.rpc_kv_stage($row_args) RETURNS bigint
+    CREATE FUNCTION pgbully.rpc_kv_stage($old_row_args) RETURNS bigint
         LANGUAGE sql AS 'SELECT 999999::bigint'});
 is($n2->safe_psql('postgres',
         "SELECT coalesce(pgbully.kv_put('rejected', 'x')::text, 'null')"),
@@ -421,7 +424,7 @@ is($n2->safe_psql('postgres',
 like(outcome_of('rejected'), qr/^failed\|.*\|rejected: a peer is at term 999999/,
     'command_status shows it rejected');
 $n1->safe_psql('postgres',
-    "DROP FUNCTION pgbully.rpc_kv_stage($row_args)");
+    "DROP FUNCTION pgbully.rpc_kv_stage($old_row_args)");
 rpc_resume($n1, 'rpc_kv_stage', $row_args);
 
 # The commit's push is lost: the follower keeps the row pending, invisible,
@@ -440,11 +443,11 @@ is(held('lostc'), '0', 'and settles the pending row');
 
 # The rollback's discard is lost: catching up drops the row once it can no
 # longer belong to a transaction still open on the leader.
-rpc_block($n1, 'rpc_kv_discard', 'text, bigint');
+rpc_block($n1, 'rpc_kv_discard', 'text, bigint, integer');
 $n2->safe_psql('postgres',
     "BEGIN; SELECT pgbully.kv_put('lostd', 'x'); ROLLBACK;");
 is(held('lostd'), '1', 'a lost discard leaves the row pending');
-rpc_resume($n1, 'rpc_kv_discard', 'text, bigint');
+rpc_resume($n1, 'rpc_kv_discard', 'text, bigint, integer');
 $n1->safe_psql('postgres', 'SELECT pgbully.kv_sync()');
 is(held('lostd'), '1', 'catching up keeps it while it may still commit');
 $n1->safe_psql('postgres', q{
