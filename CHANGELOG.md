@@ -13,6 +13,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pgbully.add_node()`, `remove_node()`, `set_debug()`, `kv_get()` and
   `kv_exists()` are `STRICT`. `add_node()` with a `NULL` address crashed the
   backend (#11).
+- The functions reporting leadership, term, state and version are
+  `VOLATILE`; as `STABLE` a long query could keep seeing a leader that had
+  already changed (#12).
 
 ## [1.0.0] - 2026-06-03
 

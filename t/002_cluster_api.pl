@@ -188,6 +188,21 @@ is(sqlstate_of($n1,
     '22004', 'rpc_kv_apply() refuses a NULL key');
 
 # ---------------------------------------------------------------------------
+# 5c. State that changes under a running query is VOLATILE
+# ---------------------------------------------------------------------------
+is($n1->safe_psql('postgres', <<'SQL'),
+SELECT string_agg(p.proname, ',' ORDER BY p.proname)
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'pgbully'
+  AND p.proname IN ('get_leader', 'get_term', 'get_worker_state',
+                    'get_version', 'is_leader', 'node_id', 'leader',
+                    'term', 'state', 'status', 'peers')
+  AND p.provolatile <> 'v'
+SQL
+    '', 'leader, term, state and version functions are VOLATILE');
+
+# ---------------------------------------------------------------------------
 # 6. The key/value store
 # ---------------------------------------------------------------------------
 

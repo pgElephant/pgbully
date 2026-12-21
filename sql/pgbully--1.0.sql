@@ -51,27 +51,27 @@ CREATE FUNCTION pgbully.rpc_kv_since(from_version bigint,
 CREATE FUNCTION pgbully.node_id()
     RETURNS integer
     AS 'MODULE_PATHNAME', 'pgbully_my_node_id'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 CREATE FUNCTION pgbully.leader()
     RETURNS integer
     AS 'MODULE_PATHNAME', 'pgbully_leader'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 CREATE FUNCTION pgbully.is_leader()
     RETURNS boolean
     AS 'MODULE_PATHNAME', 'pgbully_is_leader'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 CREATE FUNCTION pgbully.term()
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_term'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 CREATE FUNCTION pgbully.state()
     RETURNS text
     AS 'MODULE_PATHNAME', 'pgbully_state'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 CREATE FUNCTION pgbully.force_election()
     RETURNS void
@@ -92,7 +92,7 @@ CREATE FUNCTION pgbully.status(
     OUT coordinators_recv  bigint)
     RETURNS record
     AS 'MODULE_PATHNAME', 'pgbully_status'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 CREATE FUNCTION pgbully.peers(
     OUT node_id    integer,
@@ -103,7 +103,7 @@ CREATE FUNCTION pgbully.peers(
     OUT last_seen  timestamptz)
     RETURNS SETOF record
     AS 'MODULE_PATHNAME', 'pgbully_peers'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 -- Convenience view over the cluster membership.
 CREATE VIEW pgbully.cluster AS
@@ -217,13 +217,13 @@ CREATE FUNCTION pgbully.get_nodes_json()
 CREATE FUNCTION pgbully.get_worker_state()
     RETURNS text
     AS 'MODULE_PATHNAME', 'pgbully_get_worker_state'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 -- Version string, e.g. "pgbully-1.1".
 CREATE FUNCTION pgbully.get_version()
     RETURNS text
     AS 'MODULE_PATHNAME', 'pgbully_get_version'
-    LANGUAGE C IMMUTABLE;
+    LANGUAGE C;
 
 -- Self-check: shared memory attached, node id set, node listed in the cluster.
 CREATE FUNCTION pgbully.test()
@@ -242,13 +242,13 @@ CREATE FUNCTION pgbully.set_debug(enabled boolean)
 CREATE FUNCTION pgbully.get_leader()
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_get_leader_id'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 -- Current term.
 CREATE FUNCTION pgbully.get_term()
     RETURNS bigint
     AS 'MODULE_PATHNAME', 'pgbully_term'
-    LANGUAGE C STABLE;
+    LANGUAGE C;
 
 -- Pending configuration commands.  pgBully applies membership changes
 -- synchronously, so this is always empty.
