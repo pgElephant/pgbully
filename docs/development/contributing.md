@@ -32,8 +32,9 @@ style.
   libpq calls while holding it.
 - Add every new SQL function to the privilege block at the end of
   `sql/pgbully--2.0.sql`, and grant it to `PUBLIC` only if it is read-only.
-  `main` is version 2.0 in development: change the script in place. Fixes
-  for the 1.0 release are back-patched to `V1_STABLE`.
+  Make the same change, with its privileges, in `sql/pgbully--1.0--2.0.sql`
+  so that upgraded installs match fresh ones; `t/013_upgrade.pl` checks this.
+  Fixes for the 1.0 release are back-patched to `V1_STABLE`.
 
 ## Commit messages
 

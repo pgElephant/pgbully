@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Development toward 2.0 on `main`. Version 1.0 is maintained on `V1_STABLE`.
 
+### Added
+- An upgrade path from 1.0: `ALTER EXTENSION pgbully UPDATE TO '2.0'`, with
+  the 1.0 install script kept so that 1.0 can still be installed.
+  `t/013_upgrade.pl` checks that an upgraded install matches a fresh one and
+  that a running cluster can be upgraded one node at a time (#62).
+
 ## [1.0] - 2026-12-21
 
 Initial release.

@@ -54,6 +54,7 @@ nav:
       - Monitoring: operations/monitoring.md
       - Best practices: operations/best-practices.md
       - Limits: operations/limits.md
+      - Upgrading: operations/upgrading.md
       - Troubleshooting: operations/troubleshooting.md
       - FAQ: operations/faq.md
   - Development:

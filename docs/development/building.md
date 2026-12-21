@@ -55,7 +55,7 @@ PGXS appends `COPT` to the compiler flags.
 | `src/membership.c` | leader-owned, persisted membership |
 | `src/cluster_api.c`, `src/commands.c` | the cluster-manager interface and the command ring |
 | `include/pgbully.h`, `include/compat.h` | shared declarations and the PostgreSQL 15 to 18 shims |
-| `sql/pgbully--2.0.sql` | the extension script |
+| `sql/pgbully--*.sql` | the install and upgrade scripts |
 
 [Architecture](../concepts/architecture.md) explains how the parts fit
 together.
@@ -63,9 +63,21 @@ together.
 ### The extension version
 
 `main` is the development line for version 2.0, which is not released.
-Changes to its SQL objects are made in `sql/pgbully--2.0.sql` directly; there
-are no upgrade scripts yet. Version 1.0 is released and maintained on the
-`V1_STABLE` branch, where fixes are back-patched.
+Version 1.0 is released and maintained on the `V1_STABLE` branch, where fixes
+are back-patched.
+
+Three scripts are installed:
+
+| Script | Purpose |
+|---|---|
+| `sql/pgbully--2.0.sql` | creates 2.0 from scratch |
+| `sql/pgbully--1.0.sql` | the released 1.0 script, unchanged, so that 1.0 can still be installed |
+| `sql/pgbully--1.0--2.0.sql` | upgrades a 1.0 install with `ALTER EXTENSION pgbully UPDATE` |
+
+A change to the SQL objects goes into `sql/pgbully--2.0.sql` and, with the
+same effect, into `sql/pgbully--1.0--2.0.sql`, including its `GRANT` or
+`REVOKE`. `t/013_upgrade.pl` fails if an upgraded install differs from a fresh
+one. Never edit `sql/pgbully--1.0.sql`.
 
 ## Packaging
 

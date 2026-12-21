@@ -9,7 +9,9 @@ MODULE_big  = pgbully
 OBJS        = src/pgbully.o src/config.o src/shmem.o src/transport.o src/worker.o src/rpc.o src/log.o \
               src/cluster_api.o src/kv.o src/commands.o src/membership.o
 
-DATA        = sql/pgbully--2.0.sql
+# The 2.0 install script, and the 1.0 script with the upgrade from it, so that
+# a 1.0 install can be upgraded in place and tests can create one.
+DATA        = sql/pgbully--2.0.sql sql/pgbully--1.0.sql sql/pgbully--1.0--2.0.sql
 
 # Multi-node leader election cannot be exercised by single-backend pg_regress,
 # so the regression suite is TAP-based (PostgreSQL::Test::Cluster).
