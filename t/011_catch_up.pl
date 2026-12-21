@@ -95,8 +95,8 @@ ok(wait_for($n1, 'SELECT pgbully.get_leader()', '2', 'initial'),
 # 1. A read whose transaction rolls back does not leave the follower behind
 # ---------------------------------------------------------------------------
 # A read in READ COMMITTED that has written nothing catches up in a
-# transaction of its own, over a loopback connection; any other read catches
-# up in its own transaction.  Both must survive the reader rolling back.
+# transaction of its own, over a loopback connection; any other read pulls
+# inside the reader's transaction.  Both must survive the reader rolling back.
 
 # Make the follower miss one key/value write, and let a heartbeat (200ms)
 # tell it that it is behind.
@@ -222,6 +222,30 @@ usleep(600_000);
 
 is($n1->safe_psql('postgres', "SELECT pgbully.kv_get('late')"),
     'gap', 'a write pushed after a stale heartbeat is still caught up');
+
+# ---------------------------------------------------------------------------
+# 4. A kv_reset() that rolls back leaves no reset behind
+# ---------------------------------------------------------------------------
+# The leader refuses rows at or below its last reset.  A reset that never
+# committed must not make it refuse anything.
+$term = $n2->safe_psql('postgres', 'SELECT pgbully.get_term()');
+$n2->safe_psql('postgres', 'BEGIN; SELECT pgbully.kv_reset(); ROLLBACK;');
+my $rv = $n2->safe_psql('postgres',
+    'SELECT last_applied_index FROM pgbully.kv_get_stats()');
+isnt($n2->safe_psql('postgres', "SELECT pgbully.kv_list_keys()"),
+    '[]', 'a rolled-back kv_reset() empties nothing');
+
+$n2->safe_psql('postgres',
+    "SELECT pgbully.rpc_kv_apply('offered', 'o', false, $rv, $term)");
+is($n2->safe_psql('postgres', "SELECT value FROM pgbully.kv WHERE key = 'offered'"),
+    'o', 'the leader still takes a row at the version of a rolled-back reset');
+
+# A committed reset still fences older rows out.
+$n2->safe_psql('postgres', 'SELECT pgbully.kv_reset()');
+$n2->safe_psql('postgres',
+    "SELECT pgbully.rpc_kv_apply('fenced', 'f', false, $rv, $term)");
+is($n2->safe_psql('postgres', "SELECT count(*) FROM pgbully.kv WHERE key = 'fenced'"),
+    '0', 'a committed reset still refuses rows from before it');
 
 $_->stop('immediate') for @nodes;
 

@@ -51,6 +51,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a removed node cannot take the cluster over (#15).
 
 ### Fixed
+- A `kv_reset()` that rolls back no longer leaves the shared reset version
+  raised, which made the leader refuse rows at or below it until a restart;
+  the reset version is raised when the transaction commits (#42).
 - A follower believes only the key/value version and log index advertised
   by the current leader in the current term, and forgets them when either
   changes, so a heartbeat from a deposed leader can no longer make it count

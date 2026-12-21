@@ -352,13 +352,15 @@ raise_high_water(int64 v)
 /* -------------------------------------------------------------------------
  * Shared-memory marks at commit
  *
- * Catching up changes pgbully.kv inside the caller's transaction, but the
- * marks in shared memory are not transactional.  Raised at once, they would
- * outlive a rollback: a follower whose reader rolled back would keep claiming
- * rows it no longer holds and never fetch them again.  So these marks are
- * collected here and published by the transaction's commit.  A rollback, or
- * rolling back to a savepoint that recorded any of them, forgets them; the
- * node then just looks behind, and the next read catches up again.
+ * Catching up and applying a reset change pgbully.kv inside the caller's
+ * transaction, but the marks in shared memory are not transactional.  Raised
+ * at once, they would outlive a rollback: a follower whose reader rolled back
+ * would keep claiming rows it no longer holds and never fetch them again,
+ * and a leader whose kv_reset() rolled back would keep refusing rows below a
+ * reset that never happened.  So these marks are collected here and
+ * published by the transaction's commit.  A rollback, or rolling back to a
+ * savepoint that recorded any of them, forgets them; the node then just
+ * looks behind, and the next read catches up again.
  *
  * Publishing only ever raises a mark, never lowers it.
  * ------------------------------------------------------------------------- */
@@ -460,7 +462,11 @@ defer_marks(int64 version, int64 synced, int64 reset)
  * on the leader the version was taken before the deletes above, which can
  * wait behind other writers' row locks, and every version handed out in the
  * meantime is still in use.  Rewinding the counter would hand those out a
- * second time.  Caller must be inside SPI.
+ * second time.
+ *
+ * The marks in shared memory are raised when the transaction commits, not
+ * here: a kv_reset() that rolls back must not leave the node refusing rows
+ * below a reset that never happened.  Caller must be inside SPI.
  */
 static void
 apply_reset(int64 version)
@@ -476,17 +482,16 @@ apply_reset(int64 version)
     raise_marks(version, version, version);
 
     LWLockAcquire(PgbCtl->lock, LW_EXCLUSIVE);
-    if (version > PgbCtl->kv_version)
-        PgbCtl->kv_version = version;
-    if (version > PgbCtl->kv_synced)
-        PgbCtl->kv_synced = version;
-    if (version > PgbCtl->kv_reset_version)
-        PgbCtl->kv_reset_version = version;
     PgbCtl->kv_seeded = true;
     LWLockRelease(PgbCtl->lock);
+
+    defer_marks(version, version, version);
 }
 
-/* True if a row at this version predates a reset this node has applied. */
+/*
+ * True if a row at this version predates a reset this node has applied,
+ * counting one this transaction applied and has yet to commit.
+ */
 static bool
 before_reset(int64 version)
 {
@@ -495,7 +500,7 @@ before_reset(int64 version)
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
     stale = version <= PgbCtl->kv_reset_version;
     LWLockRelease(PgbCtl->lock);
-    return stale;
+    return stale || version <= deferred_marks.reset;
 }
 
 /*

@@ -176,7 +176,8 @@ member that has not caught up yet cannot push the dropped rows back. A
 member that holds less than the reset's version is raised to it, but no
 node ever lowers its version: on the leader, a reset that waits for other
 writers' row locks must not hand out again the versions they took
-meanwhile.
+meanwhile. A reset takes effect when its transaction commits; one that rolls
+back leaves no reset behind, and nothing is refused on its account.
 
 ### What the key/value store guarantees
 
