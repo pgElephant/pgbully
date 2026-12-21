@@ -55,7 +55,11 @@ returning, the leader sends the row to every member in parallel with
 - `false` if a member answers with a newer term, which means this node no
   longer leads; nothing is written.
 
-A majority is counted over the configured members, reachable or not.
+A majority is counted over the configured members, reachable or not. A
+member that the leader cannot connect to while holding one write is not
+offered the transaction's later writes, so a transaction that writes many
+keys waits out a connection attempt to a dead member once, not once per
+write.
 
 ### Push at commit
 
@@ -66,6 +70,22 @@ savepoint, the members are told to drop the held row with
 `rpc_kv_discard()`. A rolled-back write is therefore never visible anywhere
 but inside the leader's own transaction. An unreachable member does not fail
 the write; it catches up later.
+
+The client waits for the push, and cannot cancel it, because it runs after
+the transaction has ended. So the push is bounded, whatever the number of
+writes:
+
+- each member gets the rows in batches of up to 100 per call, rather than a
+  call per row;
+- a member that the transaction could not reach while holding its writes,
+  or whose call fails during the push, is not contacted again;
+- every member gets its first batch, and the later batches stop once the
+  push has taken longer than `pgbully.kv_write_timeout` (at least
+  `pgbully.connect_timeout`), or once the session is asked to cancel or
+  terminate.
+
+A row that does not reach a member this way is pulled by that member when
+it next catches up, and its command shows `proposed` until then.
 
 `PREPARE TRANSACTION` is refused in a transaction that has written to the
 store, because nothing would push the rows at `COMMIT PREPARED`.

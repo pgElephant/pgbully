@@ -163,6 +163,10 @@ A value outside the range is rejected when the configuration is loaded.
   transaction with, for example, `SET LOCAL pgbully.kv_write_timeout =
   '500ms'`. See
   [what a write's result means](cluster-api.md#what-a-writes-result-means).
+- On the leader it also bounds the push at commit: once a commit has spent
+  this long (and at least `pgbully.connect_timeout`) pushing to the peers,
+  it leaves the rest of the rows for them to catch up; see
+  [push at commit](../concepts/replication.md#push-at-commit).
 - On a follower it also bounds how long a held write whose outcome the
   follower never heard is kept before catch-up drops it; see
   [pending rows](../concepts/replication.md#pending-rows).

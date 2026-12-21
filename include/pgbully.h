@@ -372,18 +372,31 @@ extern PgbRpcResult pgbully_fetch_log_since(const PgbPeer *peer,
  * Hold a key/value write on the peers, pending, without making it visible,
  * and wait until want of them hold it, one of them reports a newer term, or
  * the deadline passes.  sent[i] is set for every peer the row was sent to,
- * held[i] for every peer that confirmed holding it, and *higher_term to the
+ * held[i] for every peer that confirmed holding it, unreachable[i] for every
+ * peer that could not be connected to at all, and *higher_term to the
  * highest term above ours that a peer reported (0 if none).  Returns the
  * number of peers that hold it.
+ *
+ * At commit the leader settles the transaction's writes on each peer in
+ * batches: pgbully_send_kv_apply_batch() pushes committed rows and
+ * pgbully_send_kv_discard_batch() drops rolled-back ones.  A peer takes a
+ * batch whole or not at all.
  */
 extern int  pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
                                    const char *key, const char *value,
                                    bool deleted, int64 version, int64 term,
                                    TimestampTz deadline, int want,
                                    bool *sent, bool *held,
-                                   int64 *higher_term);
-extern PgbRpcResult pgbully_send_kv_discard(const PgbPeer *peer,
-                                            const char *key, int64 version);
+                                   bool *unreachable, int64 *higher_term);
+extern PgbRpcResult pgbully_send_kv_apply_batch(const PgbPeer *peer, int n,
+                                                const char *const *keys,
+                                                const char *const *values,
+                                                const bool *deleted,
+                                                const int64 *versions,
+                                                const int64 *terms);
+extern PgbRpcResult pgbully_send_kv_discard_batch(const PgbPeer *peer, int n,
+                                                  const char *const *keys,
+                                                  const int64 *versions);
 
 /*
  * Membership propagation (membership.c).  Like the key/value calls these run

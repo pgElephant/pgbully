@@ -22,9 +22,9 @@
  *                peers -- pending, invisible -- and the call reports whether
  *                a majority holds it: true, or NULL after
  *                pgbully.kv_write_timeout.  The leader's commit pushes the
- *                row to every reachable peer and makes it visible; its
- *                rollback discards it.  An unreachable peer does not fail
- *                the write.
+ *                row to every reachable peer, in bounded time, and makes it
+ *                visible; its rollback discards it.  An unreachable peer
+ *                does not fail the write.
  *
  *   catch-up     the leader advertises its version on every heartbeat.  A
  *                follower that finds itself behind pulls the rows it missed
@@ -412,42 +412,6 @@ store_row(const char *key, const char *value, bool deleted,
     return false;
 }
 
-/*
- * Push one row to every reachable peer.  Best effort by design: a peer that
- * cannot be reached will pull the row when it next reads.  Returns how many
- * peers took it.
- */
-static int
-replicate_row(const char *key, const char *value, bool deleted,
-              int64 version, int64 term)
-{
-    PgbPeer     peers[PGBULLY_MAX_NODES];
-    int         npeers;
-    int32       my_id;
-    int         acked = 0;
-    int         i;
-
-    LWLockAcquire(PgbCtl->lock, LW_SHARED);
-    npeers = PgbCtl->npeers;
-    my_id = PgbCtl->my_node_id;
-    memcpy(peers, PgbCtl->peers, sizeof(PgbPeer) * npeers);
-    LWLockRelease(PgbCtl->lock);
-
-    for (i = 0; i < npeers; i++)
-    {
-        if (!peers[i].in_use || peers[i].node_id == my_id)
-            continue;
-
-        CHECK_FOR_INTERRUPTS();
-
-        if (pgbully_send_kv_apply(&peers[i], key, value, deleted,
-                                  version, term) == PGB_RPC_OK)
-            acked++;
-    }
-
-    return acked;
-}
-
 /* -------------------------------------------------------------------------
  * Replication at commit
  *
@@ -467,6 +431,14 @@ replicate_row(const char *key, const char *value, bool deleted,
  * The queue lives in TopTransactionContext.  Every entry remembers the
  * subtransaction that queued it, so rolling back to a savepoint moves that
  * savepoint's entries to the discard list and keeps the rest.
+ *
+ * The callbacks run after the transaction has ended, with interrupts held,
+ * so the client waits for them and cannot cancel them.  They therefore send
+ * each peer its rows in batches (see pgbully_send_kv_apply_batch()), contact
+ * a peer no more once a call to it has failed, and give up on whatever is
+ * left once a deadline has passed or the backend has been asked to cancel or
+ * terminate.  A row that a peer does not get this way reaches it when it
+ * next catches up; see catch_up().
  * ------------------------------------------------------------------------- */
 
 typedef struct PendingPush
@@ -492,71 +464,194 @@ static List *pending_pushes = NIL;
 static List *discarded_pushes = NIL;
 static bool push_callbacks_registered = false;
 
-/* Find a peer by id in the current membership.  False if it has gone. */
+/*
+ * Peers this transaction could not connect to while holding a write on them.
+ * kv_put() and kv_delete() stop offering writes to them, and the commit does
+ * not push to them, until the transaction ends.
+ */
+static int32 unreachable_ids[PGBULLY_MAX_NODES];
+static int  n_unreachable = 0;
+
 static bool
-lookup_peer(int32 node_id, PgbPeer *out)
+peer_unreachable(int32 node_id)
 {
-    bool        found = false;
+    int         i;
+
+    for (i = 0; i < n_unreachable; i++)
+    {
+        if (unreachable_ids[i] == node_id)
+            return true;
+    }
+    return false;
+}
+
+static void
+note_unreachable(int32 node_id)
+{
+    if (!peer_unreachable(node_id) && n_unreachable < PGBULLY_MAX_NODES)
+        unreachable_ids[n_unreachable++] = node_id;
+}
+
+/* Rows per call when the commit settles its writes on a peer. */
+#define PUSH_BATCH_ROWS 100
+
+/*
+ * One callback's worth of telling the peers what became of the writes: the
+ * current membership, and the deadline for the whole of it.
+ *
+ * Each peer is sent its first batch whatever the time, so that one peer that
+ * hangs cannot use up the time of those after it; a peer whose call fails is
+ * not contacted again.  The deadline stops the later batches, which only a
+ * transaction of more than PUSH_BATCH_ROWS writes has.  The batches go round
+ * the peers in turn, so each peer gets as far as the others.  The time spent
+ * is therefore bounded by the deadline plus a call or two per peer, each
+ * bounded by pgbully.connect_timeout, however many rows the transaction
+ * wrote.
+ */
+typedef struct PushRound
+{
+    PgbPeer     peers[PGBULLY_MAX_NODES];
+    int         npeers;
+    int         budget_ms;
+    TimestampTz deadline;
+    bool        given_up;
+} PushRound;
+
+static void
+push_round_begin(PushRound *r)
+{
+    int32       my_id;
+    int         n;
     int         i;
 
     LWLockAcquire(PgbCtl->lock, LW_SHARED);
-    for (i = 0; i < PgbCtl->npeers; i++)
+    n = PgbCtl->npeers;
+    my_id = PgbCtl->my_node_id;
+    r->npeers = 0;
+    for (i = 0; i < n; i++)
     {
-        if (PgbCtl->peers[i].in_use && PgbCtl->peers[i].node_id == node_id)
-        {
-            *out = PgbCtl->peers[i];
-            found = true;
-            break;
-        }
+        if (PgbCtl->peers[i].in_use && PgbCtl->peers[i].node_id != my_id)
+            r->peers[r->npeers++] = PgbCtl->peers[i];
     }
     LWLockRelease(PgbCtl->lock);
-    return found;
+
+    /*
+     * As long as kv_put() may wait for a write to be held, and never less
+     * than one connection attempt, so that pgbully.kv_write_timeout = 0 does
+     * not cut the push short.
+     */
+    r->budget_ms = Max(pgbully_kv_write_timeout_ms, pgbully_connect_timeout_ms);
+    r->deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+                                              r->budget_ms);
+    r->given_up = false;
 }
 
 /*
- * Tell every peer a rolled-back write was sent to that it is not coming.
- * A peer that misses this drops the row on its own later; see catch_up().
+ * May the round send another batch?  A first batch only waits for nobody to
+ * have asked this backend to cancel or terminate: interrupts are held, so
+ * that request would otherwise wait for the whole push.  A later one also
+ * needs the deadline not to have passed.
  */
-static void
-send_discards(List *pushes)
+static bool
+push_round_go(PushRound *r, bool first)
 {
-    ListCell   *lc;
+    if (!r->given_up &&
+        (QueryCancelPending || ProcDiePending ||
+         (!first && GetCurrentTimestamp() >= r->deadline)))
+        r->given_up = true;
+    return !r->given_up;
+}
 
-    foreach(lc, pushes)
-    {
-        PendingPush *pp = (PendingPush *) lfirst(lc);
-        int         i;
-
-        for (i = 0; i < pp->npeers; i++)
-        {
-            PgbPeer     peer;
-
-            if (pp->sent[i] && lookup_peer(pp->peer_ids[i], &peer))
-                pgbully_send_kv_discard(&peer, pp->key, pp->version);
-        }
-    }
+static void
+push_round_end(PushRound *r)
+{
+    if (r->given_up)
+        ereport(LOG,
+                (errmsg("pgbully: stopped settling key/value writes on the peers early"),
+                 errdetail("The deadline of %d ms passed, or the session was asked to stop.",
+                           r->budget_ms),
+                 errhint("The peers settle the remaining writes when they next catch up.")));
 }
 
 /* Push the committed writes, and record on each command how far it got. */
 static void
-send_pending(List *pushes)
+send_pending(PushRound *r, List *pushes)
 {
+    int         n = list_length(pushes);
+    PendingPush **rows;
+    const char **keys;
+    const char **values;
+    bool       *deleted;
+    int64      *versions;
+    int64      *terms;
+    int        *applied;
     ListCell   *lc;
+    int         j = 0;
+    int         p;
+    int         start;
+    int         k;
 
+    if (n == 0)
+        return;
+
+    rows = palloc(sizeof(PendingPush *) * n);
+    keys = palloc(sizeof(char *) * n);
+    values = palloc(sizeof(char *) * n);
+    deleted = palloc(sizeof(bool) * n);
+    versions = palloc(sizeof(int64) * n);
+    terms = palloc(sizeof(int64) * n);
+    applied = palloc(sizeof(int) * n);
+
+    /* In the order they were written, so a peer takes them in that order. */
     foreach(lc, pushes)
     {
         PendingPush *pp = (PendingPush *) lfirst(lc);
-        int         applied;
 
-        applied = 1 + replicate_row(pp->key, pp->value, pp->deleted,
-                                    pp->version, pp->term);
+        rows[j] = pp;
+        keys[j] = pp->key;
+        values[j] = pp->value;
+        deleted[j] = pp->deleted;
+        versions[j] = pp->version;
+        terms[j] = pp->term;
+        applied[j] = 1;         /* the leader */
+        j++;
+    }
+
+    for (start = 0; start < n && !r->given_up; start += PUSH_BATCH_ROWS)
+    {
+        int         m = Min(PUSH_BATCH_ROWS, n - start);
+
+        for (p = 0; p < r->npeers; p++)
+        {
+            int32       id = r->peers[p].node_id;
+
+            if (peer_unreachable(id))
+                continue;
+            if (!push_round_go(r, start == 0))
+                break;
+            if (pgbully_send_kv_apply_batch(&r->peers[p], m, keys + start,
+                                            values + start, deleted + start,
+                                            versions + start,
+                                            terms + start) != PGB_RPC_OK)
+            {
+                note_unreachable(id);
+                continue;
+            }
+            for (k = start; k < start + m; k++)
+                applied[k]++;
+        }
+    }
+
+    for (j = 0; j < n; j++)
+    {
+        PendingPush *pp = rows[j];
 
         if (pp->cmd <= 0)
             continue;
 
-        if (applied >= pp->needed)
+        if (applied[j] >= pp->needed)
             pgbully_command_report(pp->cmd, PGB_CMD_APPLIED, NULL,
-                                   pp->version, applied, pp->needed);
+                                   pp->version, applied[j], pp->needed);
         else
         {
             char        msg[PGBULLY_CMD_ERROR_LEN];
@@ -564,9 +659,75 @@ send_pending(List *pushes)
             snprintf(msg, sizeof(msg),
                      "committed on the leader and applied on %d of %d "
                      "required nodes; the others apply it when they catch up",
-                     applied, pp->needed);
+                     applied[j], pp->needed);
             pgbully_command_report(pp->cmd, PGB_CMD_PROPOSED, msg,
-                                   pp->version, applied, pp->needed);
+                                   pp->version, applied[j], pp->needed);
+        }
+    }
+}
+
+/*
+ * Tell every peer a rolled-back write was sent to that it is not coming.
+ * A peer that misses this drops the row on its own later; see catch_up().
+ */
+static void
+send_discards(PushRound *r, List *pushes)
+{
+    int         n = list_length(pushes);
+    const char **keys[PGBULLY_MAX_NODES];
+    int64      *versions[PGBULLY_MAX_NODES];
+    int         count[PGBULLY_MAX_NODES];
+    int         most = 0;
+    int         p;
+    int         start;
+
+    if (n == 0)
+        return;
+
+    /* The rows that went out to each peer. */
+    for (p = 0; p < r->npeers; p++)
+    {
+        int32       id = r->peers[p].node_id;
+        ListCell   *lc;
+
+        keys[p] = palloc(sizeof(char *) * n);
+        versions[p] = palloc(sizeof(int64) * n);
+        count[p] = 0;
+
+        foreach(lc, pushes)
+        {
+            PendingPush *pp = (PendingPush *) lfirst(lc);
+            int         i;
+
+            for (i = 0; i < pp->npeers; i++)
+            {
+                if (pp->peer_ids[i] == id && pp->sent[i])
+                {
+                    keys[p][count[p]] = pp->key;
+                    versions[p][count[p]] = pp->version;
+                    count[p]++;
+                    break;
+                }
+            }
+        }
+        most = Max(most, count[p]);
+    }
+
+    for (start = 0; start < most && !r->given_up; start += PUSH_BATCH_ROWS)
+    {
+        for (p = 0; p < r->npeers; p++)
+        {
+            int32       id = r->peers[p].node_id;
+
+            if (count[p] <= start || peer_unreachable(id))
+                continue;
+            if (!push_round_go(r, start == 0))
+                break;
+            if (pgbully_send_kv_discard_batch(&r->peers[p],
+                                              Min(PUSH_BATCH_ROWS, count[p] - start),
+                                              keys[p] + start,
+                                              versions[p] + start) != PGB_RPC_OK)
+                note_unreachable(id);
         }
     }
 }
@@ -624,7 +785,10 @@ push_xact_callback(XactEvent event, void *arg)
                 pushes = NIL;
             }
             if (pushes == NIL && discards == NIL)
+            {
+                n_unreachable = 0;
                 break;
+            }
 
             /*
              * The transaction has ended, so an error here could not change
@@ -635,8 +799,19 @@ push_xact_callback(XactEvent event, void *arg)
              */
             PG_TRY();
             {
-                send_discards(discards);
-                send_pending(pushes);
+                PushRound   round;
+
+                /*
+                 * A peer this transaction could not connect to while holding
+                 * its writes is left out: trying again moments later would
+                 * most likely only wait out another connection attempt.
+                 * Committed rows go first, as they matter more than discards,
+                 * which a peer also settles by itself.
+                 */
+                push_round_begin(&round);
+                send_pending(&round, pushes);
+                send_discards(&round, discards);
+                push_round_end(&round);
             }
             PG_CATCH();
             {
@@ -646,6 +821,7 @@ push_xact_callback(XactEvent event, void *arg)
                          errdetail("The peers settle them when they next catch up.")));
             }
             PG_END_TRY();
+            n_unreachable = 0;
             break;
 
         default:
@@ -770,6 +946,7 @@ stage_write(PendingPush *pp, int64 *higher_term)
 {
     PgbPeer     all[PGBULLY_MAX_NODES];
     PgbPeer     others[PGBULLY_MAX_NODES];
+    bool        unreachable[PGBULLY_MAX_NODES];
     int         npeers;
     int         nothers = 0;
     int32       my_id;
@@ -783,19 +960,25 @@ stage_write(PendingPush *pp, int64 *higher_term)
     memcpy(all, PgbCtl->peers, sizeof(PgbPeer) * npeers);
     LWLockRelease(PgbCtl->lock);
 
+    total = 1;
     for (i = 0; i < npeers; i++)
     {
-        if (!all[i].in_use)
+        if (!all[i].in_use || all[i].node_id == my_id)
             continue;
-        if (all[i].node_id != my_id)
-        {
-            pp->peer_ids[nothers] = all[i].node_id;
-            others[nothers++] = all[i];
-        }
+        total++;
+
+        /*
+         * A peer that could not be reached for an earlier write of this
+         * transaction is not offered this one: each offer would wait out
+         * another connection attempt.  It still counts towards the majority.
+         */
+        if (peer_unreachable(all[i].node_id))
+            continue;
+        pp->peer_ids[nothers] = all[i].node_id;
+        others[nothers++] = all[i];
     }
     pp->npeers = nothers;
 
-    total = nothers + 1;
     pp->needed = total / 2 + 1;
     pp->acked = 1;
     *higher_term = 0;
@@ -810,8 +993,14 @@ stage_write(PendingPush *pp, int64 *higher_term)
                                   TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
                                                               pgbully_kv_write_timeout_ms),
                                   pp->needed - 1, pp->sent, pp->held,
-                                  higher_term);
+                                  unreachable, higher_term);
     pp->acked = 1 + held;
+
+    for (i = 0; i < nothers; i++)
+    {
+        if (unreachable[i])
+            note_unreachable(pp->peer_ids[i]);
+    }
 
     if (*higher_term > 0)
         return STAGE_REJECTED;

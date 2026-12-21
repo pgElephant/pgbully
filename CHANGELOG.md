@@ -53,6 +53,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - `get_command_status()` no longer returns a key or message cut in the
   middle of a multibyte character (#43).
+- A commit that wrote many keys no longer waits once per row for every
+  unreachable peer.  The commit sends each peer its rows in batches, stops
+  contacting a peer after a failed call, and leaves the remaining batches
+  to catch-up once `pgbully.kv_write_timeout` has passed or the session is
+  asked to cancel; `kv_put()` and `kv_delete()` stop offering a
+  transaction's writes to a peer they could not connect to (#39).
 - A new leader takes the newest membership list any reachable member holds
   before it builds a change, so a change it missed is no longer undone
   (#33).

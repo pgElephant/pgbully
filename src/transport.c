@@ -561,7 +561,10 @@ pgbully_fetch_log_since(const PgbPeer *peer, int64 from_index,
  * to reads -- before they return, and count who holds it.  The calls go out
  * to every peer at once, so the wait is bounded by the deadline rather than
  * by the number of peers.  A peer whose call fails is tried again until the
- * deadline: one that is restarting may still come back in time.
+ * deadline: one that is restarting may still come back in time.  A peer that
+ * could never be connected to is reported in unreachable[], so that the
+ * caller can leave it out of the rest of its transaction instead of waiting
+ * out another connection attempt for every write.
  * ------------------------------------------------------------------------- */
 
 #define STAGE_RETRY_MS  100
@@ -571,6 +574,7 @@ typedef struct StageCall
     PgbConn    *slot;
     bool        inflight;
     bool        done;
+    bool        connect_failed; /* a connection attempt failed */
     TimestampTz retry_at;
 } StageCall;
 
@@ -591,7 +595,8 @@ int
 pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
                        const char *key, const char *value, bool deleted,
                        int64 version, int64 term, TimestampTz deadline,
-                       int want, bool *sent, bool *held, int64 *higher_term)
+                       int want, bool *sent, bool *held, bool *unreachable,
+                       int64 *higher_term)
 {
     StageCall   calls[PGBULLY_MAX_NODES];
     char        v[24];
@@ -614,6 +619,7 @@ pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
     {
         sent[i] = false;
         held[i] = false;
+        unreachable[i] = false;
     }
 
     if (want <= 0)
@@ -655,6 +661,8 @@ pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
                 {
                     if (conn != NULL)
                         stage_drop(c);
+                    else
+                        c->connect_failed = true;
                     c->retry_at = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
                                                               STAGE_RETRY_MS);
                 }
@@ -760,6 +768,15 @@ pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
                 held[map[i]] = true;
                 nheld++;
             }
+
+            /*
+             * Stop here rather than at the top of the loop, which would first
+             * retry the peers that have not answered -- and a peer that cannot
+             * be connected to holds up that pass for a whole connection
+             * attempt.
+             */
+            if (nheld >= want || *higher_term > 0)
+                break;
         }
     }
     PG_CATCH();
@@ -774,26 +791,143 @@ pgbully_stage_kv_write(const PgbPeer *peers, int npeers,
     }
     PG_END_TRY();
 
+    for (i = 0; i < npeers; i++)
+        unreachable[i] = calls[i].connect_failed && !sent[i];
+
     /* Answers still in flight are collected by get_conn() on next use. */
     return nheld;
 }
 
 /*
- * Tell a peer to drop a write it holds pending: the leader's transaction
- * rolled it back.
+ * Pushing and discarding rows in batches
+ *
+ * The leader's commit settles every row the transaction wrote.  One call per
+ * row and peer would cost a round trip each, so the rows go to each peer as
+ * arrays in a single call that runs rpc_kv_apply() or rpc_kv_discard() over
+ * them in order.  The peer handles the whole batch in one transaction: it
+ * takes all of it or none, and a batch it did not take is settled when the
+ * peer next catches up, like any lost push.
+ */
+
+static void append_array_elem(StringInfo buf, const char *s);
+
+/* Append one element to a text array literal; NULL for a null value. */
+static void
+append_array_value(StringInfo buf, const char *s)
+{
+    if (buf->len > 1)
+        appendStringInfoChar(buf, ',');
+    if (s == NULL)
+        appendStringInfoString(buf, "NULL");
+    else
+        append_array_elem(buf, s);
+}
+
+static void
+append_array_int8(StringInfo buf, int64 v)
+{
+    if (buf->len > 1)
+        appendStringInfoChar(buf, ',');
+    appendStringInfo(buf, INT64_FORMAT, v);
+}
+
+/*
+ * Push n committed rows to a peer in one call.  PGB_RPC_OK means the peer
+ * took the batch; anything else that it took none of it.
  */
 PgbRpcResult
-pgbully_send_kv_discard(const PgbPeer *peer, const char *key, int64 version)
+pgbully_send_kv_apply_batch(const PgbPeer *peer, int n,
+                            const char *const *keys,
+                            const char *const *values,
+                            const bool *deleted,
+                            const int64 *versions,
+                            const int64 *terms)
 {
-    char        v[24];
+    StringInfoData k, v, d, ver, t;
+    const char *params[5];
+    PgbRpcResult rc;
+    int         i;
+
+    initStringInfo(&k);
+    initStringInfo(&v);
+    initStringInfo(&d);
+    initStringInfo(&ver);
+    initStringInfo(&t);
+    appendStringInfoChar(&k, '{');
+    appendStringInfoChar(&v, '{');
+    appendStringInfoChar(&d, '{');
+    appendStringInfoChar(&ver, '{');
+    appendStringInfoChar(&t, '{');
+
+    for (i = 0; i < n; i++)
+    {
+        append_array_value(&k, keys[i]);
+        append_array_value(&v, values[i]);
+        append_array_value(&d, deleted[i] ? "t" : "f");
+        append_array_int8(&ver, versions[i]);
+        append_array_int8(&t, terms[i]);
+    }
+
+    appendStringInfoChar(&k, '}');
+    appendStringInfoChar(&v, '}');
+    appendStringInfoChar(&d, '}');
+    appendStringInfoChar(&ver, '}');
+    appendStringInfoChar(&t, '}');
+
+    params[0] = k.data;
+    params[1] = v.data;
+    params[2] = d.data;
+    params[3] = ver.data;
+    params[4] = t.data;
+
+    rc = call_scalar(peer,
+                     "SELECT count(pgbully.rpc_kv_apply(u.k, u.v, u.d, u.ver, u.t))"
+                     " FROM unnest($1::text[], $2::text[], $3::boolean[],"
+                     "             $4::bigint[], $5::bigint[]) AS u(k, v, d, ver, t)",
+                     5, params, NULL, 0);
+
+    pfree(k.data);
+    pfree(v.data);
+    pfree(d.data);
+    pfree(ver.data);
+    pfree(t.data);
+    return rc;
+}
+
+/* Tell a peer, in one call, to drop n rolled-back writes it holds pending. */
+PgbRpcResult
+pgbully_send_kv_discard_batch(const PgbPeer *peer, int n,
+                              const char *const *keys,
+                              const int64 *versions)
+{
+    StringInfoData k, ver;
     const char *params[2];
+    PgbRpcResult rc;
+    int         i;
 
-    snprintf(v, sizeof(v), INT64_FORMAT, version);
-    params[0] = key;
-    params[1] = v;
+    initStringInfo(&k);
+    initStringInfo(&ver);
+    appendStringInfoChar(&k, '{');
+    appendStringInfoChar(&ver, '{');
+    for (i = 0; i < n; i++)
+    {
+        append_array_value(&k, keys[i]);
+        append_array_int8(&ver, versions[i]);
+    }
+    appendStringInfoChar(&k, '}');
+    appendStringInfoChar(&ver, '}');
 
-    return call_scalar(peer, "SELECT pgbully.rpc_kv_discard($1, $2)",
-                       2, params, NULL, 0);
+    params[0] = k.data;
+    params[1] = ver.data;
+
+    rc = call_scalar(peer,
+                     "SELECT count(pgbully.rpc_kv_discard(u.k, u.ver))"
+                     " FROM unnest($1::text[], $2::bigint[]) AS u(k, ver)",
+                     2, params, NULL, 0);
+
+    pfree(k.data);
+    pfree(ver.data);
+    return rc;
 }
 
 /* -------------------------------------------------------------------------
