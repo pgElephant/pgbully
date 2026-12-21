@@ -279,9 +279,15 @@ pgbully_get_apply_queue_stats(PG_FUNCTION_ARGS)
     }
     LWLockRelease(PgbCtl->lock);
 
+    /*
+     * Rows are applied in the call that delivers them, so nothing ever
+     * waits or is dropped: depth and drops are truly zero.  There is no
+     * queue to have a capacity and nothing is retried, so those columns are
+     * NULL rather than a made-up number.
+     */
     memset(nulls, 0, sizeof(nulls));
     values[0] = Int64GetDatum(0);           /* queue_depth */
-    values[1] = Int32GetDatum(0);           /* queue_capacity */
+    nulls[1] = true;                        /* queue_capacity */
     values[2] = Int64GetDatum(received);    /* entries_enqueued */
     values[3] = Int64GetDatum(received);    /* entries_dequeued */
     values[4] = Int64GetDatum(0);           /* dropped_queue_full */
@@ -289,8 +295,8 @@ pgbully_get_apply_queue_stats(PG_FUNCTION_ARGS)
     values[6] = Int64GetDatum(0);           /* dropped_no_worker */
     values[7] = Int64GetDatum(rejected);    /* entries_rejected */
     values[8] = Int64GetDatum(applied_version);  /* last_applied_index */
-    values[9] = Int64GetDatum(0);           /* retry_index */
-    values[10] = Int64GetDatum(0);          /* retry_attempts */
+    nulls[9] = true;                        /* retry_index */
+    nulls[10] = true;                       /* retry_attempts */
     values[11] = Int32GetDatum(pending);    /* command_queue_depth */
 
     tuple = heap_form_tuple(tupdesc, values, nulls);

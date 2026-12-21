@@ -713,6 +713,17 @@ CREATE FUNCTION pgbully.record_applied_index(index bigint)
     AS 'MODULE_PATHNAME', 'pgbully_record_applied_index'
     LANGUAGE C STRICT;
 
+-- Status views over the log, the command ring and the apply path.
+CREATE VIEW pgbully.log_status AS
+SELECT pgbully.node_id() AS node_id, s.*
+FROM pgbully.log_get_stats() s;
+
+CREATE VIEW pgbully.command_status AS
+SELECT * FROM pgbully.get_command_status();
+
+CREATE VIEW pgbully.apply_queue_status AS
+SELECT * FROM pgbully.get_apply_queue_stats();
+
 -- ---------------------------------------------------------------------------
 -- Table and view privileges.  Function privileges are set in one place, at
 -- the end of this script.
@@ -726,6 +737,9 @@ GRANT SELECT ON pgbully.endpoint_hashkv TO PUBLIC;
 GRANT SELECT ON pgbully.snapshot_status TO PUBLIC;
 GRANT SELECT ON pgbully.watch_status TO PUBLIC;
 GRANT SELECT ON pgbully.log TO PUBLIC;
+GRANT SELECT ON pgbully.log_status TO PUBLIC;
+GRANT SELECT ON pgbully.command_status TO PUBLIC;
+GRANT SELECT ON pgbully.apply_queue_status TO PUBLIC;
 GRANT SELECT ON pgbully.log_state TO PUBLIC;
 
 

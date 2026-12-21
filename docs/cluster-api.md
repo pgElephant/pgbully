@@ -159,14 +159,15 @@ Columns are `cmd_position`, `command_type`, `node_id`, `address`, `port`,
 ### `pgbully.get_command_status() → table`
 
 The most recent 128 commands on this node — key/value writes
-(`kv_put`, `kv_delete`, `kv_compact`, `kv_reset`) and membership changes
+(`kv_put`, `kv_delete`, `kv_compact`, `kv_reset`), log operations
+(`log_append`, `log_commit`, `log_apply`) and membership changes
 (`add_node`, `remove_node`) — oldest first. Use it to find out what became of
 a write whose result you did not see.
 
 | Column | Type | Notes |
 |---|---|---|
 | `command_id` | `bigint` | Increases with every command on this node |
-| `command_type` | `text` | `kv_put`, `kv_delete`, `kv_compact`, `kv_reset`, `add_node`, `remove_node` |
+| `command_type` | `text` | `kv_put`, `kv_delete`, `kv_compact`, `kv_reset`, `log_append`, `log_commit`, `log_apply`, `add_node`, `remove_node` |
 | `status` | `text` | `pending`, `proposed` (sent to the peers, outcome not confirmed), `applied` or `failed` |
 | `queued` | `boolean` | True while the command is still `pending` |
 | `node_id` | `integer` | The member added or removed; `NULL` for key/value commands |
@@ -180,9 +181,10 @@ PostgreSQL restarts.
 ### `pgbully.get_apply_queue_stats() → record`
 
 The health of the path that applies rows arriving from the leader. pgBully
-applies each row in the call that delivers it, so there is no queue to fill:
-`queue_depth`, `queue_capacity`, the three `dropped_*` counters,
-`retry_index` and `retry_attempts` are always `0`.
+applies each row in the call that delivers it, so nothing waits and nothing
+is dropped: `queue_depth` and the three `dropped_*` counters are always `0`.
+There is no queue to have a capacity and nothing is retried, so
+`queue_capacity`, `retry_index` and `retry_attempts` are `NULL`.
 
 | Column | Type | Notes |
 |---|---|---|
@@ -233,6 +235,14 @@ SELECT * FROM pgbully.member_list;
 | `pgbully.cluster_overview` | The same, trimmed to the columns a dashboard needs |
 | `pgbully.worker_status` | `worker_state`, `is_running` |
 | `pgbully.nodes` | `pgbully.get_nodes()` plus the current term and state |
+
+### Log, commands and apply path
+
+| View | Reads |
+|---|---|
+| `pgbully.log_status` | this node's id plus [`pgbully.log_get_stats()`](#pgbullylog_get_stats-and-pgbullylog_get_replication_status) |
+| `pgbully.command_status` | [`pgbully.get_command_status()`](#pgbullyget_command_status--table) |
+| `pgbully.apply_queue_status` | [`pgbully.get_apply_queue_stats()`](#pgbullyget_apply_queue_stats--record) |
 | `pgbully.kv_store_status` | key/value store health: entry counts, operation counters, version |
 
 One name needs a word of warning: **`pgbully.nodes`** is both this view and

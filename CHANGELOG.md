@@ -7,6 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- The `log_status`, `command_status` and `apply_queue_status` views (#5).
 - A replicated log: `replicate_entry()`, `log_append()`, `log_commit()`,
   `log_apply()`, `log_get_entry()`, `log_get_stats()`,
   `log_get_replication_status()`, `log_sync_with_leader()`,
@@ -58,6 +59,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   already changed (#12).
 
 ### Changed
+- `get_apply_queue_stats()` reports `queue_capacity`, `retry_index` and
+  `retry_attempts` as NULL, since pgBully has no apply queue and retries
+  nothing (#5).
 - `EXECUTE` is revoked from `PUBLIC` on every function and granted back on
   the read-only ones only. `is_leader()`, `kv_get()`, `kv_exists()`,
   `kv_list_keys()` and `kv_get_stats()` were reachable through the default

@@ -149,11 +149,43 @@ foreach my $view (
        pgbully.kv_status pgbully.kv_store_status pgbully.member_details
        pgbully.auth_status pgbully.alarm_list pgbully.cluster_state
        pgbully.worker_status pgbully.cluster_overview pgbully.nodes
-       pgbully.endpoint_hashkv pgbully.snapshot_status pgbully.watch_status))
+       pgbully.endpoint_hashkv pgbully.snapshot_status pgbully.watch_status
+       pgbully.log_status pgbully.command_status pgbully.apply_queue_status))
 {
     my ($rc, $out, $err) = $n1->psql('postgres', "SELECT * FROM $view");
     is($rc, 0, "$view is selectable");
 }
+
+# The status views have exactly the columns, types and order of the API.
+my %view_columns = (
+    log_status => 'node_id integer,log_size bigint,last_index bigint,'
+      . 'commit_index bigint,last_applied bigint,replicated bigint,'
+      . 'committed bigint,applied bigint,errors bigint',
+    command_status => 'command_id bigint,command_type text,status text,'
+      . 'queued boolean,node_id integer,key text,client_id text,'
+      . 'error_message text',
+    apply_queue_status => 'queue_depth bigint,queue_capacity integer,'
+      . 'entries_enqueued bigint,entries_dequeued bigint,'
+      . 'dropped_queue_full bigint,dropped_too_large bigint,'
+      . 'dropped_no_worker bigint,entries_rejected bigint,'
+      . 'last_applied_index bigint,retry_index bigint,retry_attempts bigint,'
+      . 'command_queue_depth integer');
+foreach my $view (sort keys %view_columns)
+{
+    is($n1->safe_psql('postgres', qq{
+        SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ','
+                          ORDER BY attnum)
+        FROM pg_attribute
+        WHERE attrelid = 'pgbully.$view'::regclass AND attnum > 0}),
+        $view_columns{$view}, "pgbully.$view has the API's columns");
+}
+is($n1->safe_psql('postgres',
+        'SELECT node_id = pgbully.node_id() FROM pgbully.log_status'),
+    't', 'log_status reports this node');
+is($n1->safe_psql('postgres', q{
+    SELECT queue_capacity IS NULL AND retry_index IS NULL AND retry_attempts IS NULL
+    FROM pgbully.apply_queue_status}),
+    't', 'apply_queue_status leaves what pgBully does not track NULL');
 
 # ---------------------------------------------------------------------------
 # 5. Runtime membership changes
